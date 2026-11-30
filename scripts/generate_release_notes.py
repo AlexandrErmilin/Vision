@@ -14,6 +14,16 @@ from pathlib import Path
 def build_release_notes(tag_name: str, out_path: Path) -> Path:
     """Создаёт файл описания выпуска для заданного тега и возвращает путь к нему."""
     tag = str(tag_name or "").strip()
+    # actions/checkout может оставить облегчённый локальный тег; дотягиваем аннотацию тега безопасно через Python
+    if tag:
+        subprocess.run(
+            ["git", "fetch", "--force", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
     proc = subprocess.run(
         ["git", "for-each-ref", f"refs/tags/{tag}", "--format=%(contents)"],
         capture_output=True,
