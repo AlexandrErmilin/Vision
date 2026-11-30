@@ -40,14 +40,4 @@ pip install pyinstaller
 .\.venv\Scripts\python.exe build_release.py
 ```
 
-## Выпуск новой версии
 
-1. Обновите `APP_VERSION` в файле `version.py` (например, на `"2.3.2"`).
-2. Зафиксируйте изменения, поставьте тег и отправьте на GitHub:
-   ```powershell
-   git add -A
-   git commit -m "Выпуск Vision 2.3.2"
-   git tag -a v2.3.2 -m "Vision 2.3.2"
-   git push origin main --tags
-   ```
-3. Рабочий процесс GitHub Actions автоматически соберёт `Vision_Setup_2.3.2.exe`, `Vision_2.3.2_win64.zip` и `SHA256SUMS.txt` и опубликует их в разделе Releases.
