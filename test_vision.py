@@ -2142,11 +2142,11 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.3.1, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.3.2, Auto-Updater & Launcher ---")
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.3.1"
+        assert ver_mod.APP_VERSION == "2.3.2"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()

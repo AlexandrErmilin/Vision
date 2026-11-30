@@ -73,6 +73,29 @@ jobs:
             exit 1
           }
 
+      - name: Подготовка описания выпуска
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $tagName = "${{ github.ref_name }}"
+          git fetch --force --tags origin 2>$null
+          $tagMsg = (git for-each-ref "refs/tags/$tagName" --format="%(contents)" | Out-String).Trim()
+          if ($tagMsg -and $tagMsg -ne $tagName) {
+            $changesBlock = "`n### Изменения`n$tagMsg`n"
+          } else {
+            $changesBlock = ""
+          }
+          $md = @"
+          ## Vision $tagName (Windows x64)
+          $changesBlock
+          ### Способы установки
+          - **Установщик (``Vision_Setup_*.exe``)** — рекомендуемый вариант: установка в профиль пользователя без прав администратора, ярлык запуска и поддержка бесшовного автообновления.
+          - **Переносимая сборка (``Vision_*_win64.zip``)** — распакуйте архив и запускайте ``Vision.exe`` (также умеет обновляться автоматически).
+
+          Контрольные суммы SHA-256 приведены в файле ``SHA256SUMS.txt``.
+          "@
+          [System.IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $md, [System.Text.UTF8Encoding]::new($false))
+
       - name: Публикация выпуска на GitHub Releases
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -80,14 +103,7 @@ jobs:
           name: Vision ${{ github.ref_name }}
           draft: false
           prerelease: false
-          body: |
-            ## Vision ${{ github.ref_name }} (Windows x64)
-
-            ### Способы установки
-            - **Установщик (`Vision_Setup_*.exe`)** — рекомендуемый вариант: установка в профиль пользователя без прав администратора, ярлык запуска и поддержка бесшовного автообновления.
-            - **Переносимая сборка (`Vision_*_win64.zip`)** — распакуйте архив и запускайте `Vision.exe` (также умеет обновляться автоматически).
-
-            Контрольные суммы SHA-256 приведены в файле `SHA256SUMS.txt`.
+          body_path: release_notes.md
           files: |
             dist/Vision_Setup_*.exe
             dist/Vision_*_win64.zip
