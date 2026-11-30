@@ -1,0 +1,90 @@
+name: Сборка и выпуск Vision (Windows)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Получение исходного кода
+        uses: actions/checkout@v4
+
+      - name: Установка Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Установка зависимостей и PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Проверка установки Inno Setup 6
+        shell: powershell
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y
+          }
+
+      - name: Проверка модулей обновления и справочников
+        shell: powershell
+        run: |
+          python -c "import version, updater, species_data; assert version.APP_VERSION; assert updater.is_newer_version('9.9.9', version.APP_VERSION); assert len(species_data.COMMON_SPECIES) > 100; print('Check OK:', version.APP_VERSION)"
+
+      - name: Проверка соответствия тега и версии в коде
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart("v")
+          $codeVer = python -c "import version; print(version.APP_VERSION)"
+          if ($tagVer -ne $codeVer.Trim()) {
+            Write-Error "Тег $tagVer не совпадает с APP_VERSION=$codeVer в version.py"
+            exit 1
+          }
+
+      - name: Сборка .exe, установщика и архива
+        run: python build_release.py
+
+      - name: Самопроверка собранного Vision.exe
+        shell: powershell
+        run: |
+          $outJson = Join-Path $env:TEMP "vision_ci_selftest.json"
+          $p = Start-Process -FilePath "dist\Vision\Vision.exe" -ArgumentList @("--self-test", $outJson) -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Write-Error "Vision.exe --self-test завершился с кодом $($p.ExitCode)"
+            exit $p.ExitCode
+          }
+          $rep = Get-Content $outJson -Raw | ConvertFrom-Json
+          Write-Output $rep
+          if (-not $rep.ok) {
+            Write-Error "Проверка собранного .exe не пройдена!"
+            exit 1
+          }
+
+      - name: Публикация выпуска на GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Vision ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          body: |
+            ## Vision ${{ github.ref_name }} (Windows x64)
+
+            ### Способы установки
+            - **Установщик (`Vision_Setup_*.exe`)** — рекомендуемый вариант: установка в профиль пользователя без прав администратора, ярлык запуска и поддержка бесшовного автообновления.
+            - **Переносимая сборка (`Vision_*_win64.zip`)** — распакуйте архив и запускайте `Vision.exe` (также умеет обновляться автоматически).
+
+            Контрольные суммы SHA-256 приведены в файле `SHA256SUMS.txt`.
+          files: |
+            dist/Vision_Setup_*.exe
+            dist/Vision_*_win64.zip
+            dist/SHA256SUMS.txt

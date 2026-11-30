@@ -1,0 +1,1506 @@
+import os
+import re
+import uuid
+import shutil
+import warnings
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Any
+from collections import OrderedDict
+import numpy as np
+import pandas as pd
+
+from PyQt6 import QtCore, QtGui, QtWidgets
+
+try:
+    import geopandas as gpd
+except ImportError:
+    gpd = None
+
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
+
+
+MAX_MASK_CACHE = 32
+
+
+DEFAULT_COLUMNS = [
+    'FileName',
+    'LifeForm',
+    'Species',
+    'Diam_cm',
+    'Height_m',
+    'Crown_Area_m2',
+    'Status',
+    'Habitus',
+    'Crown_Defects',
+    'Stem_Defects',
+    'Comment',
+    'X',
+    'Y',
+    'Lat',
+    'Lon',
+    'photos'
+]
+
+COLUMN_HEADERS_RU = {
+    'FileName': 'Имя файла',
+    'LifeForm': 'Жизненная форма',
+    'Species': 'Порода',
+    'Diam_cm': 'Диаметр (см)',
+    'Height_m': 'Высота (м)',
+    'Crown_Area_m2': 'Крона (м²)',
+    'Status': 'Состояние',
+    'Habitus': 'Габитус',
+    'Crown_Defects': 'Дефекты кроны',
+    'Stem_Defects': 'Дефекты ствола',
+    'Comment': 'Примечание',
+    'X': 'X',
+    'Y': 'Y',
+    'Lat': 'Широта',
+    'Lon': 'Долгота',
+    'photos': 'Фотографии'
+}
+
+CLASS_CONFIG = {
+    't': {'name': 'Дерево', 'folder': 't', 'prefix': 't', 'label': '🌳 Дерево (папка t/)'},
+    'b': {'name': 'Кустарник', 'folder': 'b', 'prefix': 'b', 'label': '🌿 Кустарник (папка b/)'},
+    'a': {'name': 'Антропоген', 'folder': 'a', 'prefix': 'a', 'label': '🏛 Антропоген (папка a/)'},
+    'g': {'name': 'Газон', 'folder': 'g', 'prefix': 'g', 'label': '🌱 Газон / Прочее (папка g/)'},
+    'f': {'name': 'Цветник', 'folder': 'f', 'prefix': 'f', 'label': '🌸 Цветник (папка f/)'},
+    'm': {'name': 'Растительный массив', 'folder': 'm', 'prefix': 'm', 'label': '🌲 Растительный массив (папка m/)'},
+    'h': {'name': 'Живая изгородь', 'folder': 'h', 'prefix': 'h', 'label': '🎋 Живая изгородь (папка h/)'},
+    'v': {'name': 'Вертикальное озеленение', 'folder': 'v', 'prefix': 'v', 'label': '🍃 Вертикальное озеленение (папка v/)'},
+}
+
+LIFEFORM_TO_CLASS = {
+    'дерево': 't',
+    'деревья': 't',
+    'кустарник': 'b',
+    'куст': 'b',
+    'кустарники': 'b',
+    'антропоген': 'a',
+    'антропогенный': 'a',
+    'строение': 'a',
+    'сооружение': 'a',
+    'здание': 'a',
+    'маф': 'a',
+    'столб': 'a',
+    'газон': 'g',
+    'поросль': 'g',
+    'прочее': 'g',
+    'цветник': 'f',
+    'цветники': 'f',
+    'растительный массив': 'm',
+    'массив': 'm',
+    'живая изгородь': 'h',
+    'изгородь': 'h',
+    'вертикальное озеленение': 'v',
+}
+
+
+def detect_class_from_string(val: str) -> Optional[str]:
+    """Определяет код класса по строке жизненной формы (на русском)."""
+    s = str(val or '').strip().lower()
+    for k in sorted(LIFEFORM_TO_CLASS.keys(), key=len, reverse=True):
+        if k in s:
+            return LIFEFORM_TO_CLASS[k]
+    return None
+
+
+def detect_class_from_filename(fn: str) -> str:
+    """Извлекает префикс класса из имени файла или пути (t_0001 -> t, b_0002 -> b, a_0003 -> a)."""
+    p = Path(fn)
+    stem = p.stem.lower()
+    m = re.match(r'^([a-zA-Z]+)[_-]?\d*', stem)
+    if m:
+        pfx = m.group(1).lower()
+        if pfx in CLASS_CONFIG:
+            return pfx
+        if pfx.startswith('tree'):
+            return 't'
+        if pfx.startswith('bush'):
+            return 'b'
+        if pfx.startswith(('anthro', 'antrop')):
+            return 'a'
+    for part in reversed(p.parts[:-1]):
+        part_lower = part.lower()
+        if part_lower in CLASS_CONFIG:
+            return part_lower
+        if part_lower.startswith('tree'):
+            return 't'
+        if part_lower.startswith('bush'):
+            return 'b'
+        if part_lower.startswith(('anthro', 'antrop')):
+            return 'a'
+    return 't'
+
+
+def get_lifeform_name_for_filename(fn: str) -> str:
+    """Возвращает русское наименование жизненной формы по имени файла (.las/.laz)."""
+    cls_code = detect_class_from_filename(fn)
+    return CLASS_CONFIG.get(cls_code, CLASS_CONFIG['t'])['name']
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    """Безопасно преобразует значение (включая NaN, None, запятую) к конечному float."""
+    if val is None or pd.isna(val):
+        return default
+    try:
+        res = float(str(val).replace(',', '.').strip())
+        return res if np.isfinite(res) else default
+    except (ValueError, TypeError):
+        return default
+
+
+class TreeTableModel(QtCore.QAbstractTableModel):
+    """
+    Табличная модель Qt для синхронизации и быстрого редактирования атрибутов
+    деревьев с автоматическим отслеживанием изменений и валидацией типов данных.
+    Гарантирует точную привязку данных к именам колонок независимо от их порядка в файле.
+    """
+    data_changed_signal = QtCore.pyqtSignal()
+
+    def __init__(self, df: pd.DataFrame, parent=None):
+        super().__init__(parent)
+        self._columns = [c for c in DEFAULT_COLUMNS if c in df.columns] + [
+            c for c in df.columns if c not in DEFAULT_COLUMNS and c != 'geometry'
+        ]
+        self._df = df[self._columns].copy()
+        self._geometry = df['geometry'].copy() if 'geometry' in df.columns else None
+        self.is_dirty = False
+        self.is_dark_theme = True
+        self._row_style_cache: Dict[int, Tuple[QtGui.QColor, Optional[QtGui.QColor]]] = {}
+
+    def set_dark_theme(self, is_dark: bool):
+        """Переключает цветовую схему таблицы (светлая/тёмная) и обновляет отображение."""
+        self.is_dark_theme = is_dark
+        self._row_style_cache.clear()
+        if len(self._df) > 0 and len(self._columns) > 0:
+            top_left = self.index(0, 0)
+            bottom_right = self.index(len(self._df) - 1, len(self._columns) - 1)
+            self.dataChanged.emit(top_left, bottom_right, [QtCore.Qt.ItemDataRole.ForegroundRole, QtCore.Qt.ItemDataRole.BackgroundRole])
+
+    def rowCount(self, parent=QtCore.QModelIndex()) -> int:
+        return len(self._df)
+
+    def columnCount(self, parent=QtCore.QModelIndex()) -> int:
+        return len(self._columns)
+
+    def data(self, index: QtCore.QModelIndex, role=QtCore.Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+
+        row = index.row()
+        col = index.column()
+        if row < 0 or row >= len(self._df) or col < 0 or col >= len(self._columns):
+            return None
+
+        col_name = self._columns[col]
+        row_idx = self._df.index[row]
+        val = self._df.at[row_idx, col_name] if col_name in self._df.columns else None
+
+        if role == QtCore.Qt.ItemDataRole.EditRole:
+            if col_name in ['Diam_cm', 'Height_m', 'Crown_Area_m2', 'X', 'Y', 'Lat', 'Lon']:
+                try:
+                    return float(val) if not pd.isna(val) and val is not None else 0.0
+                except (ValueError, TypeError):
+                    return 0.0
+            if col_name == 'Status':
+                if pd.isna(val) or val is None or not str(val).strip() or str(val).strip().lower() in ['nan', 'none']:
+                    return "Хорошее"
+            if col_name == 'LifeForm':
+                s_lf = str(val or '').strip()
+                if not s_lf or s_lf.lower() in ['nan', 'none'] or '\ufffd' in s_lf or '?' in s_lf or not any('\u0400' <= ch <= '\u04FF' for ch in s_lf):
+                    fn = str(self._df.at[row_idx, 'FileName'] if 'FileName' in self._df.columns else '').lower()
+                    return get_lifeform_name_for_filename(fn)
+            if pd.isna(val) or val is None:
+                return ""
+            return str(val)
+
+        if role == QtCore.Qt.ItemDataRole.DisplayRole:
+            if col_name == 'Status':
+                if pd.isna(val) or val is None or not str(val).strip() or str(val).strip().lower() in ['nan', 'none']:
+                    return "Хорошее"
+            if col_name == 'LifeForm':
+                s_lf = str(val or '').strip()
+                if not s_lf or s_lf.lower() in ['nan', 'none'] or '\ufffd' in s_lf or '?' in s_lf or not any('\u0400' <= ch <= '\u04FF' for ch in s_lf):
+                    fn = str(self._df.at[row_idx, 'FileName'] if 'FileName' in self._df.columns else '').lower()
+                    return get_lifeform_name_for_filename(fn)
+
+            if pd.isna(val) or val is None:
+                return ""
+            if isinstance(val, (float, np.floating)):
+                if col_name in ['Diam_cm', 'Height_m', 'Crown_Area_m2']:
+                    return f"{val:.1f}"
+                if col_name in ['Lat', 'Lon']:
+                    return f"{val:.6f}"
+                if col_name in ['X', 'Y']:
+                    return f"{val:.3f}"
+            return str(val)
+
+        if role == QtCore.Qt.ItemDataRole.TextAlignmentRole:
+            if col_name in ['Diam_cm', 'Height_m', 'Crown_Area_m2', 'X', 'Y', 'Lat', 'Lon']:
+                return QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter
+            return QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter
+
+        if role in (QtCore.Qt.ItemDataRole.ForegroundRole, QtCore.Qt.ItemDataRole.BackgroundRole):
+            cached_style = self._row_style_cache.get(row)
+            if cached_style is None:
+                raw_status = self._df.at[row_idx, 'Status'] if 'Status' in self._df.columns else ''
+                status_str = str(raw_status).strip() if not pd.isna(raw_status) and raw_status is not None else ''
+                if not status_str or status_str.lower() in ['nan', 'none']:
+                    status_str = 'Хорошее'
+                status_val = status_str.lower()
+
+                if 'хор' in status_val:
+                    fg = QtGui.QColor('#2b9348' if not self.is_dark_theme else '#74c69d')
+                elif 'удовл' in status_val:
+                    fg = QtGui.QColor('#d48b00' if not self.is_dark_theme else '#ffd166')
+                elif 'неуд' in status_val:
+                    fg = QtGui.QColor('#e76f51' if not self.is_dark_theme else '#f4a261')
+                elif 'авар' in status_val or 'сухостой' in status_val:
+                    fg = QtGui.QColor('#d90429' if not self.is_dark_theme else '#ff6b6b')
+                else:
+                    fg = QtGui.QColor('#212529' if not self.is_dark_theme else '#e0e1dd')
+
+                if 'авар' in status_val or 'сухостой' in status_val:
+                    bg = QtGui.QColor(255, 200, 200, 110) if not self.is_dark_theme else QtGui.QColor(90, 30, 30, 80)
+                else:
+                    bg = None
+
+                cached_style = (fg, bg)
+                self._row_style_cache[row] = cached_style
+
+            fg_status, bg_alert = cached_style
+
+            if role == QtCore.Qt.ItemDataRole.ForegroundRole:
+                if col_name == 'Status':
+                    return fg_status
+                return QtGui.QColor('#212529' if not self.is_dark_theme else '#e0e1dd')
+
+            if role == QtCore.Qt.ItemDataRole.BackgroundRole:
+                if bg_alert is not None:
+                    return bg_alert
+                if not self.is_dark_theme:
+                    return QtGui.QColor(245, 247, 250) if row % 2 == 1 else QtGui.QColor(255, 255, 255)
+                return QtGui.QColor(30, 32, 40) if row % 2 == 1 else QtGui.QColor(24, 25, 32)
+
+        return None
+
+    def headerData(self, section: int, orientation: QtCore.Qt.Orientation, role=QtCore.Qt.ItemDataRole.DisplayRole) -> Any:
+        if orientation == QtCore.Qt.Orientation.Horizontal and role == QtCore.Qt.ItemDataRole.DisplayRole:
+            if 0 <= section < len(self._columns):
+                col_name = self._columns[section]
+                return COLUMN_HEADERS_RU.get(col_name, col_name)
+        if orientation == QtCore.Qt.Orientation.Vertical and role == QtCore.Qt.ItemDataRole.DisplayRole:
+            return str(section + 1)
+        return None
+
+    def flags(self, index: QtCore.QModelIndex) -> QtCore.Qt.ItemFlag:
+        if not index.isValid():
+            return QtCore.Qt.ItemFlag.NoItemFlags
+
+        col = index.column()
+        if 0 <= col < len(self._columns):
+            col_name = self._columns[col]
+            # Имя файла и координаты только для чтения в таблице (редактируются через функции или инспектор)
+            if col_name in ['FileName', 'X', 'Y', 'Lat', 'Lon']:
+                return QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable
+
+        return QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable | QtCore.Qt.ItemFlag.ItemIsEditable
+
+    def setData(self, index: QtCore.QModelIndex, value: Any, role=QtCore.Qt.ItemDataRole.EditRole) -> bool:
+        if not index.isValid() or role != QtCore.Qt.ItemDataRole.EditRole:
+            return False
+
+        row = index.row()
+        col = index.column()
+        if row < 0 or row >= len(self._df) or col < 0 or col >= len(self._columns):
+            return False
+
+        col_name = self._columns[col]
+        row_idx = self._df.index[row]
+
+        # Преобразование типов
+        try:
+            col_dtype = self._df[col_name].dtype
+            if col_name in ['Diam_cm', 'Height_m', 'Crown_Area_m2']:
+                clean_val = str(value).replace(',', '.').strip()
+                val = float(clean_val) if clean_val else 0.0
+                if not np.isfinite(val) or val < 0.0:
+                    return False
+            elif pd.api.types.is_bool_dtype(col_dtype):
+                val = str(value).strip().lower() in ('1', 'true', 'yes', 'да')
+            elif pd.api.types.is_integer_dtype(col_dtype):
+                clean_val = str(value).replace(',', '.').strip()
+                if not clean_val:
+                    return False
+                f_val = float(clean_val)
+                if not np.isfinite(f_val) or not f_val.is_integer():
+                    return False
+                val = int(f_val)
+            elif pd.api.types.is_float_dtype(col_dtype):
+                clean_val = str(value).replace(',', '.').strip()
+                if not clean_val:
+                    val = np.nan
+                else:
+                    val = float(clean_val)
+                    if not np.isfinite(val):
+                        return False
+            else:
+                val = str(value).strip()
+
+            self._df.at[row_idx, col_name] = val
+            self.is_dirty = True
+            if col_name == 'Status':
+                self._row_style_cache.pop(row, None)
+                top_left = self.index(row, 0)
+                bottom_right = self.index(row, len(self._columns) - 1)
+                self.dataChanged.emit(top_left, bottom_right, [
+                    QtCore.Qt.ItemDataRole.DisplayRole,
+                    QtCore.Qt.ItemDataRole.EditRole,
+                    QtCore.Qt.ItemDataRole.ForegroundRole,
+                    QtCore.Qt.ItemDataRole.BackgroundRole
+                ])
+            else:
+                self.dataChanged.emit(index, index, [QtCore.Qt.ItemDataRole.DisplayRole, QtCore.Qt.ItemDataRole.EditRole])
+            self.data_changed_signal.emit()
+            return True
+        except (ValueError, TypeError):
+            return False
+
+    def get_row_dict(self, row: int) -> Dict[str, Any]:
+        if 0 <= row < len(self._df):
+            return self._df.iloc[row].to_dict()
+        return {}
+
+    def update_row_dict(self, row: int, data_dict: Dict[str, Any]):
+        if 0 <= row < len(self._df):
+            row_idx = self._df.index[row]
+            changed = False
+            for k, v in data_dict.items():
+                if k in self._df.columns:
+                    old_v = self._df.at[row_idx, k]
+                    is_same = False
+                    if pd.isna(old_v) and pd.isna(v):
+                        is_same = True
+                    else:
+                        try:
+                            is_same = bool(old_v == v)
+                        except Exception:
+                            is_same = False
+                    if not is_same:
+                        self._df.at[row_idx, k] = v
+                        changed = True
+            if changed:
+                self.is_dirty = True
+                if 'Status' in data_dict:
+                    self._row_style_cache.pop(row, None)
+                start_idx = self.index(row, 0)
+                end_idx = self.index(row, len(self._columns) - 1)
+                self.dataChanged.emit(start_idx, end_idx)
+                self.data_changed_signal.emit()
+
+    def reload_dataframe(self, new_df: pd.DataFrame):
+        """Безопасная перезагрузка DataFrame в модель без потери структуры колонок."""
+        self.beginResetModel()
+        self._columns = [c for c in DEFAULT_COLUMNS if c in new_df.columns] + [
+            c for c in new_df.columns if c not in DEFAULT_COLUMNS and c != 'geometry'
+        ]
+        self._df = new_df[self._columns].copy()
+        self._geometry = new_df['geometry'].copy() if 'geometry' in new_df.columns else None
+        self.is_dirty = False
+        self._row_style_cache.clear()
+        self.endResetModel()
+
+    def get_dataframe(self) -> pd.DataFrame:
+        df_out = self._df.copy()
+        if self._geometry is not None and len(self._geometry) == len(df_out) and self._geometry.index.equals(df_out.index):
+            df_out['geometry'] = self._geometry.copy()
+        return df_out
+
+
+class ProjectDataManager:
+    """
+    Менеджер файловой структуры проекта: связывает облака .las/.laz,
+    фотографии и таблицы атрибутов (.csv, .xlsx, .gpkg).
+    Обеспечивает синхронное переименование, смену классов и перенумерацию файлов на диске.
+    """
+    def __init__(self, project_dir: Path):
+        self.project_dir = Path(project_dir)
+        self.csv_path: Optional[Path] = None
+        self.xlsx_path: Optional[Path] = None
+        self.gpkg_path: Optional[Path] = None
+        self.photos_dir: Optional[Path] = None
+        self.crs = None
+
+        self.df: pd.DataFrame = pd.DataFrame()
+        self.las_index: Dict[str, Path] = {}          # stem / filename -> Path to .las
+        self.photo_index: Dict[str, List[Path]] = {}   # stem / filename -> List of photo Paths
+        self.mask_index: Dict[str, Path] = {}          # stem / filename -> Path to _mask.png
+        self.camera_meta: Dict[str, Any] = {}          # photo_path -> camera intrinsics, T, yaw
+        self.camera_meta_path: Optional[Path] = None   # Path to camera_meta.json
+        self._mask_cache: OrderedDict[str, QtGui.QPixmap] = OrderedDict() # LRU memory cache for pixmaps
+
+        self._scan_and_load()
+
+    def _rebuild_indexes(self):
+        """Полная переиндексация файлов .las, фотографий и масок на диске."""
+        self.las_index.clear()
+        self.photo_index.clear()
+        self.mask_index.clear()
+        self._mask_cache.clear()
+
+        # Поиск папки photos
+        candidate_photos = self.project_dir / "photos"
+        if candidate_photos.is_dir():
+            self.photos_dir = candidate_photos
+        else:
+            self.photos_dir = None
+
+        # Индексация всех .las / .laz файлов
+        for root, dirs, files in os.walk(self.project_dir):
+            rel_parts = [p.lower() for p in Path(root).relative_to(self.project_dir).parts]
+            dirs[:] = [d for d in dirs if d.lower() not in ('photos', '__macosx') and not d.lower().startswith('_tmp_ren_')]
+            if any(p in ('photos', '__macosx') or p.startswith('_tmp_ren_') for p in rel_parts):
+                continue
+            for f in files:
+                if f.lower().endswith(('.las', '.laz')):
+                    fp = Path(root) / f
+                    self.las_index[f] = fp
+                    self.las_index[fp.stem] = fp
+
+        # Индексация фотографий и масок
+        search_photo_dirs = [self.photos_dir] if self.photos_dir else [self.project_dir]
+        for p_dir in search_photo_dirs:
+            if p_dir and p_dir.exists():
+                for root, dirs, files in os.walk(p_dir):
+                    rel_parts = [p.lower() for p in Path(root).relative_to(self.project_dir).parts]
+                    dirs[:] = [d for d in dirs if not d.lower().startswith('_tmp_ren_')]
+                    if any(p.startswith('_tmp_ren_') for p in rel_parts):
+                        continue
+
+                    # Исключаем папку photos/config из поиска фотографий
+                    if len(rel_parts) >= 2 and rel_parts[0] == 'photos' and rel_parts[1] == 'config':
+                        continue
+
+                    # Папка photos/mask содержит исключительно маски
+                    if len(rel_parts) >= 2 and rel_parts[0] == 'photos' and rel_parts[1] == 'mask':
+                        for f in files:
+                            if f.lower().endswith(('.png', '.jpg', '.jpeg')):
+                                mask_p = Path(root) / f
+                                self.mask_index[mask_p.name] = mask_p
+                                self.mask_index[mask_p.stem] = mask_p
+                                base_key = mask_p.stem.replace('_mask', '')
+                                self.mask_index[base_key] = mask_p
+                        continue
+
+                    for f in files:
+                        fl = f.lower()
+                        # Маски облака точек сохраняем отдельно в mask_index (не показываем в карусели фото)
+                        if fl.endswith(('_mask.png', '_mask.jpg', '_mask.jpeg')):
+                            mask_p = Path(root) / f
+                            self.mask_index[mask_p.name] = mask_p
+                            self.mask_index[mask_p.stem] = mask_p
+                            base_key = mask_p.stem.replace('_mask', '')
+                            self.mask_index[base_key] = mask_p
+                            continue
+
+                        if fl.endswith(('.jpg', '.jpeg', '.png')):
+                            photo_p = Path(root) / f
+                            m = re.match(r'^([a-zA-Z]+_\d+)', photo_p.stem)
+                            base_key = m.group(1) if m else photo_p.stem.split('.')[0]
+
+                            if base_key not in self.photo_index:
+                                self.photo_index[base_key] = []
+                            if photo_p not in self.photo_index[base_key]:
+                                self.photo_index[base_key].append(photo_p)
+
+                            if photo_p.stem not in self.photo_index:
+                                self.photo_index[photo_p.stem] = []
+                            if photo_p not in self.photo_index[photo_p.stem]:
+                                self.photo_index[photo_p.stem].append(photo_p)
+
+        # Сортировка списков фото
+        for k in self.photo_index:
+            self.photo_index[k] = sorted(self.photo_index[k], key=lambda p: p.name)
+
+        # Загрузка метаданных ориентирования камер camera_meta.json (photos/config/ или корень)
+        self.camera_meta = {}
+        self.camera_meta_path = None
+        meta_candidates = [
+            self.project_dir / "photos" / "config" / "camera_meta.json",
+            self.project_dir / "photos" / "camera_meta.json",
+            self.project_dir / "camera_meta.json"
+        ]
+        for mc in meta_candidates:
+            if mc.exists():
+                try:
+                    import json
+                    with open(mc, 'r', encoding='utf-8') as f:
+                        self.camera_meta = json.load(f)
+                    self.camera_meta_path = mc
+                    break
+                except Exception as ex_m:
+                    print(f"Предупреждение: ошибка чтения {mc.name}: {ex_m}")
+
+    def _scan_and_load(self):
+        self._rebuild_indexes()
+
+        # Поиск табличных файлов
+        def _get_candidates(pattern_pref: str, pattern_all: str) -> List[Path]:
+            cands = [p for p in self.project_dir.glob(pattern_pref) if not p.name.startswith(('~$', '.'))]
+            if not cands:
+                cands = [p for p in self.project_dir.glob(pattern_all) if not p.name.startswith(('~$', '.'))]
+            return sorted(cands, key=lambda p: p.name)
+
+        csv_candidates = _get_candidates('*_Tree_WGS.csv', '*.csv')
+        xlsx_candidates = _get_candidates('*_Tree_WGS.xlsx', '*.xlsx')
+        gpkg_candidates = _get_candidates('*_Tree_WGS.gpkg', '*.gpkg')
+
+        self.csv_path = csv_candidates[0] if csv_candidates else None
+        self.xlsx_path = xlsx_candidates[0] if xlsx_candidates else None
+        self.gpkg_path = gpkg_candidates[0] if gpkg_candidates else None
+
+        loaded = False
+        # Пробуем загрузить CSV
+        if self.csv_path:
+            for enc in ['utf-8-sig', 'utf-8', 'cp1251']:
+                try:
+                    self.df = pd.read_csv(self.csv_path, encoding=enc)
+                    loaded = True
+                    break
+                except Exception:
+                    continue
+
+        # Если не вышло с CSV, пробуем Excel
+        if not loaded and self.xlsx_path:
+            try:
+                self.df = pd.read_excel(self.xlsx_path, sheet_name=0)
+                loaded = True
+            except Exception:
+                pass
+
+        # Если не вышло с Excel, пробуем GPKG
+        if not loaded and self.gpkg_path and gpd is not None:
+            try:
+                gdf = gpd.read_file(self.gpkg_path)
+                self.crs = gdf.crs
+                self.df = pd.DataFrame(gdf)
+                loaded = True
+            except Exception:
+                pass
+
+        # Если GPKG существует, подгружаем геометрию и CRS для сохранения
+        if self.gpkg_path and gpd is not None and not self.df.empty:
+            try:
+                gdf = gpd.read_file(self.gpkg_path)
+                self.crs = gdf.crs
+                if 'geometry' in gdf.columns:
+                    geom_assigned = False
+                    if 'FileName' in gdf.columns and 'FileName' in self.df.columns:
+                        geom_map = dict(zip(gdf['FileName'].astype(str), gdf.geometry))
+                        mapped = [geom_map.get(str(fn)) for fn in self.df['FileName']]
+                        if not all(g is None for g in mapped):
+                            self.df['geometry'] = mapped
+                            geom_assigned = True
+                    if not geom_assigned and len(gdf) == len(self.df):
+                        self.df['geometry'] = gdf.geometry.values
+            except Exception:
+                pass
+
+        # Если таблиц нет вообще, создаем таблицу из найденных .las файлов
+        if not loaded or self.df.empty:
+            rows = []
+            for fname, las_p in sorted(self.las_index.items()):
+                if '.' in fname: # Только полные имена файлов
+                    lform = get_lifeform_name_for_filename(fname)
+                    rows.append({
+                        'FileName': fname,
+                        'LifeForm': lform,
+                        'Species': '',
+                        'Diam_cm': 0.0,
+                        'Height_m': 0.0,
+                        'Crown_Area_m2': 0.0,
+                        'Status': 'Хорошее',
+                        'Habitus': '',
+                        'Crown_Defects': '',
+                        'Stem_Defects': '',
+                        'Comment': '',
+                        'X': 0.0,
+                        'Y': 0.0,
+                        'Lat': 0.0,
+                        'Lon': 0.0,
+                        'photos': ''
+                    })
+            self.df = pd.DataFrame(rows)
+
+        # Гарантируем наличие необходимых колонок
+        for col in DEFAULT_COLUMNS:
+            if col not in self.df.columns:
+                self.df[col] = "" if col not in ['Diam_cm', 'Height_m', 'Crown_Area_m2', 'X', 'Y', 'Lat', 'Lon'] else 0.0
+
+        string_cols = ['FileName', 'LifeForm', 'Species', 'Status', 'Habitus', 'Crown_Defects', 'Stem_Defects', 'Comment', 'photos']
+        for sc in string_cols:
+            if sc in self.df.columns and self.df[sc].dtype != object:
+                self.df[sc] = self.df[sc].fillna('').astype(str).replace('nan', '')
+
+        # Упорядочиваем колонки в DataFrame: сначала DEFAULT_COLUMNS, затем остальные
+        ordered_cols = [c for c in DEFAULT_COLUMNS if c in self.df.columns] + [
+            c for c in self.df.columns if c not in DEFAULT_COLUMNS
+        ]
+        self.df = self.df[ordered_cols].copy()
+
+        # 1. Автозаполнение Status: если пусто, null или NaN -> 'Хорошее'
+        if 'Status' in self.df.columns:
+            self.df['Status'] = self.df['Status'].fillna('Хорошее')
+            self.df['Status'] = self.df['Status'].astype(str).apply(
+                lambda s: 'Хорошее' if not s or s.strip().lower() in ['nan', 'none', ''] else s.strip()
+            )
+
+        # 2. Автозаполнение LifeForm: исправление битых символов кодировки / NaN по имени файла
+        def fix_lifeform_val(row):
+            lf = str(row.get('LifeForm', '') or '').strip()
+            fn = str(row.get('FileName', '') or '').strip()
+            if not lf or lf.lower() in ['nan', 'none'] or '\ufffd' in lf or '?' in lf or not any('\u0400' <= ch <= '\u04FF' for ch in lf):
+                return get_lifeform_name_for_filename(fn)
+            return lf
+        if 'LifeForm' in self.df.columns:
+            self.df['LifeForm'] = self.df.apply(fix_lifeform_val, axis=1)
+
+        # 3. Автозаполнение photos: если колонка пуста, связываем по photo_index
+        for idx in range(len(self.df)):
+            curr_photos = str(self.df.at[self.df.index[idx], 'photos'] or '').strip()
+            if not curr_photos or curr_photos.lower() in ['nan', 'none']:
+                row_dict = self.df.iloc[idx].to_dict()
+                found_photos = self.get_photos_for_row(row_dict)
+                if found_photos:
+                    rel_p = "; ".join([p.relative_to(self.project_dir).as_posix() for p in found_photos])
+                    self.df.at[self.df.index[idx], 'photos'] = rel_p
+
+        # 4. Очистка строк от строковых 'nan'
+        for col in ['Species', 'Habitus', 'Crown_Defects', 'Stem_Defects', 'Comment']:
+            if col in self.df.columns:
+                self.df[col] = self.df[col].fillna('').astype(str).replace('nan', '')
+
+        # 5. Расчет отсутствующих геометрических метрик из облаков точек .las (Height_m, Crown_Area_m2, X, Y)
+        need_geom = False
+        for col in ['Height_m', 'Crown_Area_m2', 'X', 'Y']:
+            if col in self.df.columns:
+                s_num = pd.to_numeric(self.df[col], errors='coerce')
+                cond = (s_num <= 0.0) if col in ('Height_m', 'Crown_Area_m2') else (s_num == 0.0)
+                if s_num.isna().any() or cond.any():
+                    need_geom = True
+                    break
+        if need_geom:
+            self._fill_missing_geometry_from_las()
+
+    def invalidate_mask_cache_for_row(self, row_dict: Dict[str, Any]):
+        """Удаляет закэшированные маски для всех фотографий объекта из LRU кэша."""
+        photos = self.get_photos_for_row(row_dict)
+        for p in photos:
+            p_res = str(p.resolve())
+            p_str = str(p)
+            p_posix = p.as_posix()
+            keys_to_del = [k for k in self._mask_cache if k in (p_res, p_str, p_posix) or p.name in k or p.stem in k]
+            for k in keys_to_del:
+                self._mask_cache.pop(k, None)
+
+    def recalculate_row_geometry_from_las(self, row_idx: int, only_missing: bool = False) -> Dict[str, float]:
+        """
+        Пересчитывает Height_m, Crown_Area_m2, X, Y из файла .las для указанной строки таблицы,
+        обновляет self.df, инвалидирует кэш масок фото для этого объекта и возвращает словарь метрик.
+        Если only_missing=True, заполняются только отсутствующие / нулевые значения без перезаписи уже заданных.
+        """
+        if row_idx < 0 or row_idx >= len(self.df):
+            return {}
+
+        row_dict = self.df.iloc[row_idx].to_dict()
+        las_p = self.get_las_path_for_row(row_dict)
+        if not las_p or not las_p.exists():
+            return {}
+
+        metrics: Dict[str, float] = {}
+        try:
+            import laspy
+            import cv2
+
+            las = laspy.read(str(las_p))
+            if len(las.x) == 0:
+                return {}
+
+            pts_x = np.asarray(las.x, dtype=np.float64)
+            pts_y = np.asarray(las.y, dtype=np.float64)
+            pts_z = np.asarray(las.z, dtype=np.float64)
+
+            calc_h = round(float(np.max(pts_z) - np.min(pts_z)), 1)
+            calc_x = round(float(np.mean(pts_x)), 3)
+            calc_y = round(float(np.mean(pts_y)), 3)
+
+            calc_area = 0.0
+            if len(pts_x) >= 3:
+                cx, cy = np.mean(pts_x), np.mean(pts_y)
+                step = 5 if len(pts_x) >= 50 else 1
+                pts_2d = np.column_stack((pts_x[::step] - cx, pts_y[::step] - cy)).astype(np.float32)
+                if len(pts_2d) >= 3:
+                    hull = cv2.convexHull(pts_2d)
+                    calc_area = round(float(cv2.contourArea(hull)), 1)
+
+            idx_label = self.df.index[row_idx]
+            for num_col in ('Height_m', 'Crown_Area_m2', 'X', 'Y'):
+                if num_col in self.df.columns and not pd.api.types.is_float_dtype(self.df[num_col].dtype):
+                    self.df[num_col] = pd.to_numeric(self.df[num_col], errors='coerce').astype(float)
+
+            old_h = _safe_float(row_dict.get('Height_m', 0.0))
+            old_area = _safe_float(row_dict.get('Crown_Area_m2', 0.0))
+            old_x = _safe_float(row_dict.get('X', 0.0))
+            old_y = _safe_float(row_dict.get('Y', 0.0))
+
+            if only_missing:
+                target_h = calc_h if old_h <= 0.0 else old_h
+                target_area = calc_area if old_area <= 0.0 else old_area
+                if old_x == 0.0 and old_y == 0.0:
+                    target_x, target_y = calc_x, calc_y
+                else:
+                    target_x, target_y = old_x, old_y
+            else:
+                target_h = calc_h
+                target_area = calc_area
+                # Проверяем, не являются ли существующие координаты georeferenced (например WGS / UTM / МСК > 1000м),
+                # в то время как координаты из .las локально центрированы (0..100м)
+                if (abs(old_x) > 1000.0 or abs(old_y) > 1000.0) and (abs(calc_x) < 100.0 and abs(calc_y) < 100.0):
+                    target_x = old_x
+                    target_y = old_y
+                else:
+                    target_x = calc_x
+                    target_y = calc_y
+
+            self.df.at[idx_label, 'Height_m'] = target_h
+            self.df.at[idx_label, 'Crown_Area_m2'] = target_area
+            self.df.at[idx_label, 'X'] = target_x
+            self.df.at[idx_label, 'Y'] = target_y
+
+            metrics = {
+                'Height_m': target_h,
+                'Crown_Area_m2': target_area,
+                'X': target_x,
+                'Y': target_y
+            }
+
+            self.invalidate_mask_cache_for_row(row_dict)
+        except Exception as ex:
+            print(f"Ошибка пересчета геометрии для строки {row_idx}: {ex}")
+
+        return metrics
+
+    def _fill_missing_geometry_from_las(self):
+        """Рассчитывает высоту, площадь кроны и координаты X, Y напрямую из .las файлов, если они нулевые или отсутствуют."""
+        if self.df.empty:
+            return
+        h_s = pd.to_numeric(self.df.get('Height_m', 0.0), errors='coerce').fillna(0.0)
+        area_s = pd.to_numeric(self.df.get('Crown_Area_m2', 0.0), errors='coerce').fillna(0.0)
+        x_s = pd.to_numeric(self.df.get('X', 0.0), errors='coerce').fillna(0.0)
+        y_s = pd.to_numeric(self.df.get('Y', 0.0), errors='coerce').fillna(0.0)
+        missing_mask = (h_s <= 0.0) | (area_s <= 0.0) | ((x_s == 0.0) & (y_s == 0.0))
+        for idx in np.flatnonzero(missing_mask.to_numpy()):
+            self.recalculate_row_geometry_from_las(int(idx), only_missing=True)
+
+    def get_mask_pixmap_for_photo(self, photo_path: Path, las_path: Optional[Path] = None) -> Optional[QtGui.QPixmap]:
+        """
+        Возвращает полупрозрачную RGBA маску облака точек для заданной фотографии.
+        1. Если существует заранее сгенерированный файл _mask.png/.jpg/.jpeg, загружает его моментально.
+        2. Иначе, если доступны метаданные камеры (camera_meta.json) и файл .las,
+           рассчитывает проекцию 3D точек на лету и кэширует результат.
+        """
+        if not photo_path or not photo_path.exists():
+            return None
+
+        # Проверка LRU кэша в памяти
+        cache_key = str(photo_path.resolve())
+        if cache_key in self._mask_cache:
+            self._mask_cache.move_to_end(cache_key)
+            return self._mask_cache[cache_key]
+
+        def _cache_and_return(pix: QtGui.QPixmap) -> QtGui.QPixmap:
+            self._mask_cache[cache_key] = pix
+            self._mask_cache.move_to_end(cache_key)
+            if len(self._mask_cache) > MAX_MASK_CACHE:
+                self._mask_cache.popitem(last=False)
+            return pix
+
+        # 1. Поиск заранее сгенерированного файла маски на диске (.png, .jpg, .jpeg)
+        p_class = photo_path.parent.name
+        mask_base = self.project_dir / "photos" / "mask"
+        mask_candidates: List[Path] = []
+        for ext in ('.png', '.jpg', '.jpeg'):
+            mask_candidates.extend([
+                mask_base / p_class / f"{photo_path.stem}_mask{ext}",
+                mask_base / p_class / f"{photo_path.stem}{ext}",
+                mask_base / f"{photo_path.stem}_mask{ext}",
+                mask_base / f"{photo_path.stem}{ext}",
+                photo_path.with_name(f"{photo_path.stem}_mask{ext}"),
+            ])
+
+        if photo_path.stem in self.mask_index:
+            mask_candidates.append(self.mask_index[photo_path.stem])
+        if photo_path.name in self.mask_index:
+            mask_candidates.append(self.mask_index[photo_path.name])
+
+        candidate_mask = None
+        for cand in mask_candidates:
+            if cand and Path(cand).exists() and Path(cand).resolve() != photo_path.resolve():
+                candidate_mask = Path(cand)
+                break
+
+        if candidate_mask and candidate_mask.exists():
+            try:
+                reader_m = QtGui.QImageReader(str(candidate_mask))
+                reader_m.setAutoTransform(True)
+                img_m = reader_m.read()
+                if not img_m.isNull():
+                    return _cache_and_return(QtGui.QPixmap.fromImage(img_m))
+            except Exception:
+                pass
+            pix = QtGui.QPixmap(str(candidate_mask))
+            if not pix.isNull():
+                return _cache_and_return(pix)
+
+        # 2. Динамический расчет проекции на лету через camera_meta.json и .las
+        if not self.camera_meta:
+            return None
+
+        # Поиск метаданных для текущего фото в camera_meta
+        meta_entry = None
+        try:
+            rel_posix = photo_path.relative_to(self.project_dir).as_posix()
+            meta_entry = self.camera_meta.get(rel_posix)
+        except ValueError:
+            pass
+
+        if not meta_entry:
+            meta_entry = (
+                self.camera_meta.get(f"photos/{photo_path.parent.name}/{photo_path.name}") or
+                self.camera_meta.get(photo_path.name) or
+                self.camera_meta.get(photo_path.stem)
+            )
+
+        if not meta_entry:
+            for k, v in self.camera_meta.items():
+                if photo_path.name in k or (isinstance(v, dict) and v.get('image_name') == photo_path.name):
+                    meta_entry = v
+                    break
+
+        if not meta_entry:
+            return None
+
+        target_las = las_path
+        if not target_las and 'las_file' in meta_entry:
+            cand_las = self.project_dir / meta_entry['las_file']
+            if cand_las.exists():
+                target_las = cand_las
+
+        if not target_las or not target_las.exists():
+            return None
+
+        try:
+            import laspy
+            import cv2
+            las = laspy.read(str(target_las))
+            if len(las.x) == 0:
+                return None
+            pts = np.vstack((las.x, las.y, las.z)).T
+
+            params = meta_entry.get('params', {})
+            T_data = meta_entry.get('T')
+            if not params or not T_data:
+                return None
+            T = np.array(T_data, dtype=np.float64)
+
+            # Получаем размеры изображения без декодирования всего JPEG в память
+            reader = QtGui.QImageReader(str(photo_path))
+            reader.setAutoTransform(True)
+            size = reader.size()
+            if not size.isValid():
+                return None
+            img_w, img_h = size.width(), size.height()
+            trans = reader.transformation()
+            if hasattr(QtGui, "QImageIOHandler") and hasattr(QtGui.QImageIOHandler, "Transformation"):
+                if bool(trans & QtGui.QImageIOHandler.Transformation.TransformationRotate90):
+                    img_w, img_h = img_h, img_w
+
+            pts_h = np.hstack((pts, np.ones((len(pts), 1), dtype=pts.dtype)))
+            pts_cam = (T @ pts_h.T).T
+            valid_mask = pts_cam[:, 2] > 0.05
+            depth = pts_cam[valid_mask, 2]
+            u = params['fx'] * (pts_cam[valid_mask, 0] / depth) + params['cx']
+            v = params['fy'] * (pts_cam[valid_mask, 1] / depth) + params['cy']
+
+            in_frame = (u >= 0) & (u < img_w) & (v >= 0) & (v < img_h)
+            pts_u = u[in_frame].astype(np.int32)
+            pts_v = v[in_frame].astype(np.int32)
+
+            if len(pts_u) == 0:
+                return None
+
+            mask_rgba = np.zeros((img_h, img_w, 4), dtype=np.uint8)
+            pts_2d = np.column_stack((pts_u, pts_v))
+            if len(pts_2d) >= 3:
+                hull = cv2.convexHull(pts_2d)
+                cv2.fillPoly(mask_rgba, [hull], (0, 230, 120, 75))
+                cv2.polylines(mask_rgba, [hull], isClosed=True, color=(0, 255, 180, 220), thickness=2)
+
+            if len(pts_u) > 0:
+                step = max(1, len(pts_u) // 8000)
+                sub_u = pts_u[::step]
+                sub_v = pts_v[::step]
+                # Быстрая векторизованная отрисовка точек 3x3 пикселя в RGBA
+                for du in (-1, 0, 1):
+                    for dv in (-1, 0, 1):
+                        uu = np.clip(sub_u + du, 0, img_w - 1)
+                        vv = np.clip(sub_v + dv, 0, img_h - 1)
+                        mask_rgba[vv, uu] = (50, 255, 200, 180)
+
+            # Напрямую создаем QImage в формате RGBA8888 без вызова cv2.cvtColor
+            h, w, ch = mask_rgba.shape
+            bytes_per_line = ch * w
+            qimg = QtGui.QImage(mask_rgba.data, w, h, bytes_per_line, QtGui.QImage.Format.Format_RGBA8888)
+            pix = QtGui.QPixmap.fromImage(qimg.copy())
+            return _cache_and_return(pix)
+        except Exception as e:
+            print(f"Ошибка динамического построения маски для {photo_path.name}: {e}")
+            return None
+
+    def get_las_path_for_row(self, row_dict: Dict[str, Any]) -> Optional[Path]:
+        fn = str(row_dict.get('FileName', '')).strip()
+        if fn in self.las_index:
+            return self.las_index[fn]
+        stem = Path(fn).stem
+        if stem in self.las_index:
+            return self.las_index[stem]
+        return None
+
+    def get_photos_for_row(self, row_dict: Dict[str, Any]) -> List[Path]:
+        fn = str(row_dict.get('FileName', '')).strip()
+        stem = Path(fn).stem
+
+        # 1. Проверяем столбец photos в таблице
+        photos_str = str(row_dict.get('photos', '') or '').strip()
+        res_paths = []
+        if photos_str and photos_str.lower() != 'nan':
+            items = [p.strip() for p in photos_str.split(';') if p.strip()]
+            for item in items:
+                norm_item = item.replace('\\', '/')
+                p_cand = Path(norm_item)
+                if not p_cand.is_absolute():
+                    p_cand = self.project_dir / norm_item
+                if p_cand.exists() and p_cand not in res_paths:
+                    res_paths.append(p_cand)
+
+        # Если фотографии найдены в столбце photos таблицы, они имеют абсолютный приоритет
+        if res_paths:
+            return res_paths
+
+        # 2. Проверяем photo_index по stem
+        if stem in self.photo_index:
+            for p in self.photo_index[stem]:
+                if p not in res_paths:
+                    res_paths.append(p)
+
+        # 3. Базовый ключ (например t_0001 из t_0001_1)
+        if not res_paths:
+            m = re.match(r'^([a-zA-Z]+_\d+)', stem)
+            if m:
+                b_key = m.group(1)
+                if b_key in self.photo_index:
+                    for p in self.photo_index[b_key]:
+                        if p not in res_paths:
+                            res_paths.append(p)
+
+        return res_paths
+
+    def get_class_of_row(self, row_idx: int) -> str:
+        """Определяет текущий класс строки ('t', 'b', 'g', etc.)."""
+        if row_idx < 0 or row_idx >= len(self.df):
+            return 't'
+
+        # 1. По пути к файлу .las
+        row_dict = self.df.iloc[row_idx].to_dict()
+        las_p = self.get_las_path_for_row(row_dict)
+        if las_p:
+            p_name = las_p.parent.name.lower()
+            if p_name in CLASS_CONFIG:
+                return p_name
+
+        # 2. По имени файла
+        fn = str(row_dict.get('FileName', '') or '')
+        c_fn = detect_class_from_filename(fn)
+        if c_fn:
+            return c_fn
+
+        # 3. По значению LifeForm
+        lf = str(row_dict.get('LifeForm', '') or '')
+        c_lf = detect_class_from_string(lf)
+        if c_lf:
+            return c_lf
+
+        return 't'
+
+    def sync_from_dataframe(self, df: pd.DataFrame):
+        """
+        Обновляет внутренний self.df из переданного DataFrame (например, из модели TreeTableModel),
+        сохраняя колонку geometry, если она присутствовала в проекте.
+        """
+        geom_col = None
+        if 'geometry' in self.df.columns:
+            geom_col = self.df['geometry'].copy()
+        elif 'geometry' in df.columns:
+            geom_col = df['geometry'].copy()
+
+        self.df = df.copy()
+        if geom_col is not None and len(geom_col) == len(self.df) and geom_col.index.equals(self.df.index):
+            self.df['geometry'] = geom_col
+
+    def change_object_class(self, row_idx: int, target_class: str) -> Tuple[bool, str]:
+        """
+        Изменяет класс объекта (например кустарник -> дерево), перемещает его файлы
+        в целевую папку и корректно перенумеровывает все объекты без пропусков.
+        """
+        if row_idx < 0 or row_idx >= len(self.df):
+            return False, "Неверный индекс объекта"
+
+        target_class = target_class.lower()
+        if target_class not in CLASS_CONFIG:
+            return False, f"Неизвестный класс '{target_class}'"
+
+        current_class = self.get_class_of_row(row_idx)
+        if current_class == target_class:
+            return True, f"Объект уже принадлежит классу {CLASS_CONFIG[target_class]['name']} ({target_class})"
+
+        # Выполняем упорядочивание и перенумерацию с учетом нового класса (LifeForm обновится после успешного переноса)
+        return self.renumber_all_objects(target_class_override={row_idx: target_class})
+
+    def renumber_all_objects(self, target_class_override: Optional[Dict[int, str]] = None, df: Optional[pd.DataFrame] = None) -> Tuple[bool, str]:
+        """
+        Упорядочивает и перенумеровывает все объекты проекта без пропусков (t_0001.., b_0001..).
+        Перемещает и переименовывает соответствующие .las/.laz файлы и фотографии на диске.
+        Обновляет DataFrame и немедленно сохраняет .csv, .xlsx, .gpkg с созданием .bak бэкапов.
+        """
+        if df is not None:
+            self.sync_from_dataframe(df)
+
+        if self.df.empty:
+            return False, "Таблица проекта пуста"
+
+        target_class_override = target_class_override or {}
+
+        # 1. Определение целевого класса для каждой строки
+        row_classes = []
+        for r in range(len(self.df)):
+            if r in target_class_override:
+                c = target_class_override[r]
+            else:
+                c = self.get_class_of_row(r)
+            row_classes.append(c)
+
+        # 2. Определение исходного класса для каждой строки
+        orig_classes = [self.get_class_of_row(r) for r in range(len(self.df))]
+
+        classes_present = []
+        for c in row_classes:
+            if c not in classes_present:
+                classes_present.append(c)
+
+        # 3. Назначение новых имен (new_stem, new_las_name)
+        new_names: Dict[int, str] = {}
+        for c in classes_present:
+            # Разделяем на уже бывшие в классе c и новые прибывшие в c
+            existing_rows = [r for r in range(len(self.df)) if row_classes[r] == c and orig_classes[r] == c]
+            new_arrived_rows = [r for r in range(len(self.df)) if row_classes[r] == c and orig_classes[r] != c]
+
+            def get_row_num(r_idx):
+                fn = str(self.df.iloc[r_idx].get('FileName', ''))
+                m = re.search(r'\d+', fn)
+                return int(m.group(0)) if m else r_idx
+
+            existing_rows.sort(key=get_row_num)
+            ordered_rows = existing_rows + new_arrived_rows
+
+            for num, r in enumerate(ordered_rows, start=1):
+                new_stem = f"{c}_{num:04d}"
+                new_names[r] = new_stem
+
+        # 4. Составление плана перемещений файлов
+        file_moves: List[Tuple[Path, Path]] = []
+        new_row_data: Dict[int, Dict[str, Any]] = {}
+        photos_base = self.photos_dir or (self.project_dir / "photos")
+
+        for r in range(len(self.df)):
+            row_dict = self.df.iloc[r].to_dict()
+            new_stem = new_names[r]
+            c = row_classes[r]
+
+            # 4.1 LAS файл
+            old_las = self.get_las_path_for_row(row_dict)
+            las_ext = old_las.suffix if old_las else ".las"
+            new_las_name = f"{new_stem}{las_ext}"
+            new_las_path = self.project_dir / c / new_las_name
+
+            if old_las and old_las.exists():
+                if old_las.resolve() != new_las_path.resolve():
+                    file_moves.append((old_las, new_las_path))
+                old_las_bak = old_las.with_suffix(old_las.suffix + '.bak')
+                if old_las_bak.exists():
+                    new_las_bak = new_las_path.with_suffix(new_las_path.suffix + '.bak')
+                    if old_las_bak.resolve() != new_las_bak.resolve():
+                        file_moves.append((old_las_bak, new_las_bak))
+
+            # 4.2 Фотографии
+            old_photos = self.get_photos_for_row(row_dict)
+            new_photos = []
+            dest_photo_dir = photos_base / c
+
+            if old_photos:
+                mask_base = photos_base / "mask"
+                has_mask_dir = mask_base.is_dir()
+                dest_mask_dir = (mask_base / c) if has_mask_dir else dest_photo_dir
+
+                def find_candidate_masks(photo_p: Path) -> List[Path]:
+                    cands = []
+                    p_cls = photo_p.parent.name
+                    for ext in ('.png', '.jpg', '.jpeg'):
+                        cands.extend([
+                            mask_base / p_cls / f"{photo_p.stem}_mask{ext}",
+                            mask_base / p_cls / f"{photo_p.stem}{ext}",
+                            mask_base / f"{photo_p.stem}_mask{ext}",
+                            mask_base / f"{photo_p.stem}{ext}",
+                            photo_p.with_name(f"{photo_p.stem}_mask{ext}"),
+                        ])
+                    return [p for p in cands if p.exists()]
+
+                if len(old_photos) == 1:
+                    p_ext = old_photos[0].suffix or ".jpg"
+                    new_p = dest_photo_dir / f"{new_stem}{p_ext}"
+                    new_photos.append(new_p)
+                    if old_photos[0].resolve() != new_p.resolve():
+                        file_moves.append((old_photos[0], new_p))
+
+                    p0 = old_photos[0]
+                    found_masks = find_candidate_masks(p0)
+                    if found_masks:
+                        m_cand = found_masks[0]
+                        m_ext = m_cand.suffix or ".png"
+                        new_mask = dest_mask_dir / f"{new_stem}_mask{m_ext}"
+                        if m_cand.resolve() != new_mask.resolve():
+                            file_moves.append((m_cand, new_mask))
+                else:
+                    for p_idx, old_p in enumerate(old_photos, start=1):
+                        p_ext = old_p.suffix or ".jpg"
+                        new_p = dest_photo_dir / f"{new_stem}_{p_idx}{p_ext}"
+                        new_photos.append(new_p)
+                        if old_p.resolve() != new_p.resolve():
+                            file_moves.append((old_p, new_p))
+
+                        found_masks = find_candidate_masks(old_p)
+                        if found_masks:
+                            m_cand = found_masks[0]
+                            m_ext = m_cand.suffix or ".png"
+                            new_mask = dest_mask_dir / f"{new_stem}_{p_idx}_mask{m_ext}"
+                            if m_cand.resolve() != new_mask.resolve():
+                                file_moves.append((m_cand, new_mask))
+
+            # Относительные пути фото для таблицы
+            photos_rel_str = "; ".join([p.relative_to(self.project_dir).as_posix() for p in new_photos]) if new_photos else ""
+
+            target_lf = CLASS_CONFIG.get(c, {}).get('name', str(row_dict.get('LifeForm', '')))
+            new_row_data[r] = {
+                'FileName': new_las_name,
+                'LifeForm': target_lf,
+                'photos': photos_rel_str
+            }
+
+        # 5. Выполнение перемещений файлов методом двух фаз через temp_dir
+        if file_moves:
+            seen_srcs = set()
+            seen_dsts = set()
+            dedup_moves: List[Tuple[Path, Path]] = []
+            for src, dst in file_moves:
+                if not src.exists():
+                    continue
+                try:
+                    src_res = src.resolve()
+                    dst_res = dst.resolve()
+                except Exception:
+                    continue
+                if src_res == dst_res:
+                    seen_srcs.add(src_res)
+                    seen_dsts.add(dst_res)
+                    continue
+                if src_res in seen_srcs or dst_res in seen_dsts:
+                    continue
+                seen_srcs.add(src_res)
+                seen_dsts.add(dst_res)
+                dedup_moves.append((src, dst))
+            file_moves = dedup_moves
+
+        if file_moves:
+            temp_dir = self.project_dir / f"_tmp_ren_{uuid.uuid4().hex[:8]}"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            temp_stage: List[Tuple[Path, Path, Path]] = [] # (temp_path, final_dest, orig_src)
+            moved_to_dst: List[Tuple[Path, Path]] = []
+
+            try:
+                # Фаза 1: Перемещение в temp_dir
+                for idx, (src, dst) in enumerate(file_moves):
+                    tmp_file = temp_dir / f"stage_{idx}_{src.name}"
+                    shutil.move(str(src), str(tmp_file))
+                    temp_stage.append((tmp_file, dst, src))
+
+                # Фаза 2: Перемещение из temp_dir в финальное место
+                for tmp_file, dst, src in temp_stage:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    if dst.exists():
+                        dst.unlink()
+                    shutil.move(str(tmp_file), str(dst))
+                    moved_to_dst.append((dst, src))
+
+            except Exception as e:
+                # Аварийный откат в две фазы для исключения коллизий имен
+                rb_stage: List[Tuple[Path, Path]] = []
+                for idx, (dst, src) in enumerate(moved_to_dst):
+                    if dst.exists():
+                        try:
+                            rb_tmp = temp_dir / f"rb_{idx}_{dst.name}"
+                            shutil.move(str(dst), str(rb_tmp))
+                            rb_stage.append((rb_tmp, src))
+                        except Exception:
+                            pass
+                for tmp_file, dst, src in temp_stage:
+                    if tmp_file.exists():
+                        rb_stage.append((tmp_file, src))
+                for tmp_f, orig_src in rb_stage:
+                    if tmp_f.exists():
+                        try:
+                            orig_src.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(tmp_f), str(orig_src))
+                        except Exception:
+                            pass
+                shutil.rmtree(str(temp_dir), ignore_errors=True)
+                return False, f"Ошибка при перемещении файлов: {e}"
+            finally:
+                shutil.rmtree(str(temp_dir), ignore_errors=True)
+
+            # 5.1 Обновление camera_meta при перемещении файлов с раздельными маппингами
+            if self.camera_meta and file_moves:
+                las_rel_map = {}
+                photo_rel_map = {}
+                photo_name_map = {}
+
+                def _rel_parts_lower(p: Path) -> List[str]:
+                    try:
+                        return [part.lower() for part in p.relative_to(self.project_dir).parts]
+                    except ValueError:
+                        return [part.lower() for part in p.parts]
+
+                for src, dst in file_moves:
+                    src_suffix = src.suffix.lower()
+                    try:
+                        src_rel = src.relative_to(self.project_dir).as_posix()
+                        dst_rel = dst.relative_to(self.project_dir).as_posix()
+                    except ValueError:
+                        src_rel = src.as_posix()
+                        dst_rel = dst.as_posix()
+
+                    if src_suffix in ('.las', '.laz'):
+                        las_rel_map[src_rel] = dst_rel
+                        las_rel_map[src.name] = dst.name
+                    elif src_suffix in ('.jpg', '.jpeg', '.png'):
+                        is_mask_file = (
+                            '_mask' in src.stem.lower()
+                            or '_mask' in dst.stem.lower()
+                            or 'mask' in _rel_parts_lower(src)
+                            or 'mask' in _rel_parts_lower(dst)
+                        )
+                        if not is_mask_file:
+                            photo_rel_map[src_rel] = dst_rel
+                            photo_rel_map[src.name] = dst.name
+                            photo_rel_map[src.stem] = dst.stem
+                            photo_name_map[src.name] = dst.name
+                            photo_name_map[src_rel] = dst_rel
+                            photo_name_map[src.stem] = dst.stem
+
+                new_camera_meta = {}
+                for k, v in self.camera_meta.items():
+                    k_norm = str(k).replace('\\', '/')
+                    new_k = photo_rel_map.get(k, photo_rel_map.get(k_norm, k))
+                    if isinstance(v, dict):
+                        new_v = dict(v)
+                        if 'image_name' in new_v:
+                            img_n = str(new_v['image_name'])
+                            img_n_norm = img_n.replace('\\', '/')
+                            if img_n in photo_name_map:
+                                new_v['image_name'] = photo_name_map[img_n]
+                            elif img_n_norm in photo_name_map:
+                                new_v['image_name'] = photo_name_map[img_n_norm]
+                        if 'las_file' in new_v:
+                            curr_las = str(new_v['las_file'])
+                            curr_las_norm = curr_las.replace('\\', '/')
+                            if curr_las in las_rel_map:
+                                new_v['las_file'] = las_rel_map[curr_las]
+                            elif curr_las_norm in las_rel_map:
+                                new_v['las_file'] = las_rel_map[curr_las_norm]
+                        new_camera_meta[new_k] = new_v
+                    else:
+                        new_camera_meta[new_k] = v
+
+                self.camera_meta = new_camera_meta
+
+                # Сохраняем обновленный camera_meta.json на диск
+                target_meta_path = self.camera_meta_path
+                if not target_meta_path:
+                    cand_cfg = self.project_dir / "photos" / "config"
+                    if cand_cfg.is_dir():
+                        target_meta_path = cand_cfg / "camera_meta.json"
+                    else:
+                        target_meta_path = self.project_dir / "camera_meta.json"
+
+                try:
+                    import json
+                    target_meta_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(target_meta_path, 'w', encoding='utf-8') as f:
+                        json.dump(self.camera_meta, f, indent=2, ensure_ascii=False)
+                    self.camera_meta_path = target_meta_path
+                except Exception as ex_cm:
+                    print(f"Предупреждение: не удалось сохранить обновленный camera_meta.json: {ex_cm}")
+
+        # 6. Обновление DataFrame
+        for col in ['FileName', 'LifeForm', 'photos']:
+            if col in self.df.columns and self.df[col].dtype != object:
+                self.df[col] = self.df[col].astype(object)
+
+        self.last_renumber_row_names = {r: data['FileName'] for r, data in new_row_data.items()}
+        for r, data in new_row_data.items():
+            idx_label = self.df.index[r]
+            self.df.at[idx_label, 'FileName'] = data['FileName']
+            self.df.at[idx_label, 'LifeForm'] = data['LifeForm']
+            self.df.at[idx_label, 'photos'] = data['photos']
+
+        # Сортировка self.df по порядку классов (CLASS_CONFIG) и номерам FileName с сохранением geometry
+        class_keys = list(CLASS_CONFIG.keys())
+        class_rank = {c: i for i, c in enumerate(class_keys)}
+
+        def _df_sort_key(row):
+            fn = str(row.get('FileName', ''))
+            cls_code = detect_class_from_filename(fn)
+            rank = class_rank.get(cls_code, 999)
+            m = re.search(r'\d+', fn)
+            num = int(m.group(0)) if m else 0
+            return (rank, num, fn)
+
+        sort_indices = sorted(range(len(self.df)), key=lambda i: _df_sort_key(self.df.iloc[i]))
+        self.df = self.df.iloc[sort_indices].reset_index(drop=True)
+
+        # 7. Обновление индексов в памяти
+        self._rebuild_indexes()
+
+        # 8. Сохранение обновленной таблицы во все форматы (.csv, .xlsx, .gpkg)
+        ok, msg = self.save_changes(self.df)
+        if not ok:
+            return False, f"Файлы перемещены, но ошибка при сохранении таблиц: {msg}"
+
+        return True, f"Успешно перенумеровано {len(self.df)} объектов. {msg}"
+
+    def save_changes(self, updated_df: pd.DataFrame) -> Tuple[bool, str]:
+        """Сохраняет обновленную таблицу во все существующие форматы проекта (.csv, .xlsx, .gpkg)."""
+        messages = []
+        try:
+            # Подготовка таблицы без колонки geometry для CSV и Excel
+            export_df = updated_df.drop(columns=['geometry'], errors='ignore')
+
+            # 1. Сохранение CSV
+            target_csv = self.csv_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.csv")
+            if target_csv.exists():
+                shutil.copy2(str(target_csv), str(target_csv.with_suffix('.csv.bak')))
+            export_df.to_csv(target_csv, index=False, encoding='utf-8-sig')
+            self.csv_path = target_csv
+            messages.append("CSV")
+
+            # 2. Сохранение XLSX
+            if openpyxl is not None:
+                target_xlsx = self.xlsx_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.xlsx")
+                if target_xlsx.exists():
+                    shutil.copy2(str(target_xlsx), str(target_xlsx.with_suffix('.xlsx.bak')))
+                with pd.ExcelWriter(target_xlsx, engine='openpyxl') as writer:
+                    export_df.to_excel(writer, sheet_name='Tree', index=False)
+                self.xlsx_path = target_xlsx
+                messages.append("Excel")
+
+            # 3. Сохранение GPKG
+            if gpd is not None:
+                has_existing_gpkg = self.gpkg_path is not None and self.gpkg_path.exists()
+                has_crs_and_geom = self.crs is not None and 'geometry' in updated_df.columns
+                if has_existing_gpkg or has_crs_and_geom:
+                    target_gpkg = self.gpkg_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.gpkg")
+                    try:
+                        if target_gpkg.exists():
+                            shutil.copy2(str(target_gpkg), str(target_gpkg.with_suffix('.gpkg.bak')))
+
+                        crs_to_use = self.crs
+                        if crs_to_use is None and 'WGS' in target_gpkg.name:
+                            crs_to_use = "EPSG:4326"
+
+                        if 'geometry' in updated_df.columns:
+                            geom_series = updated_df['geometry']
+                            if geom_series is not None and len(geom_series) > 0 and isinstance(geom_series.iloc[0], str):
+                                try:
+                                    import shapely.wkt
+                                    geom_series = geom_series.apply(lambda v: shapely.wkt.loads(v) if isinstance(v, str) and v.startswith(('POINT', 'POLYGON', 'LINESTRING')) else v)
+                                except Exception:
+                                    pass
+                            gdf_to_save = gpd.GeoDataFrame(updated_df, geometry=geom_series, crs=crs_to_use)
+                            if gdf_to_save.crs is None and 'WGS' in target_gpkg.name:
+                                gdf_to_save.set_crs("EPSG:4326", inplace=True)
+                            target_gpkg.unlink(missing_ok=True)
+                            with warnings.catch_warnings():
+                                warnings.filterwarnings("ignore", message=r".*'crs' was not provided.*", category=UserWarning)
+                                gdf_to_save.to_file(str(target_gpkg), driver='GPKG', layer='Tree')
+                            self.gpkg_path = target_gpkg
+                            messages.append("GPKG")
+                        elif target_gpkg.exists():
+                            orig_gdf = gpd.read_file(target_gpkg)
+                            gpkg_crs = orig_gdf.crs or crs_to_use
+                            if gpkg_crs is None and 'WGS' in target_gpkg.name:
+                                gpkg_crs = "EPSG:4326"
+                            # Выравниваем геометрию по FileName (или по индексам при совпадении длины)
+                            if 'FileName' in orig_gdf.columns and 'FileName' in export_df.columns:
+                                fn_to_geom = dict(zip(orig_gdf['FileName'], orig_gdf.geometry))
+                                aligned_geom = [fn_to_geom.get(fn, None) for fn in export_df['FileName']]
+                                if any(g is not None for g in aligned_geom):
+                                    for i, g in enumerate(aligned_geom):
+                                        if g is None and i < len(orig_gdf):
+                                            aligned_geom[i] = orig_gdf.geometry.iloc[i]
+                                    gdf_to_save = gpd.GeoDataFrame(export_df, geometry=aligned_geom, crs=gpkg_crs)
+                                elif len(orig_gdf) == len(export_df):
+                                    gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
+                                else:
+                                    gdf_to_save = orig_gdf
+                            elif len(orig_gdf) == len(export_df):
+                                gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
+                            else:
+                                gdf_to_save = orig_gdf
+                            if gdf_to_save.crs is None and 'WGS' in target_gpkg.name:
+                                gdf_to_save.set_crs("EPSG:4326", inplace=True)
+                            target_gpkg.unlink(missing_ok=True)
+                            with warnings.catch_warnings():
+                                warnings.filterwarnings("ignore", message=r".*'crs' was not provided.*", category=UserWarning)
+                                gdf_to_save.to_file(str(target_gpkg), driver='GPKG', layer='Tree')
+                            self.gpkg_path = target_gpkg
+                            messages.append("GPKG")
+                    except Exception as ex:
+                        print(f"[Warning] Failed to save GPKG: {ex}")
+
+            self.df = updated_df.copy()
+            return True, f"Успешно сохранены файлы: {', '.join(messages)}"
+        except Exception as e:
+            return False, f"Ошибка при сохранении: {str(e)}"

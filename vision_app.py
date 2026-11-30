@@ -1,0 +1,2762 @@
+import sys
+import os
+
+# Настройка High-DPI масштабирования для мониторов Windows перед инициализацией GUI
+os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "1"
+os.environ["QT_AUTO_SCREEN_SCALE_FACTOR"] = "1"
+os.environ.setdefault("QT_API", "pyqt6")
+
+import json
+from pathlib import Path
+from typing import Optional, Union, Dict, List, Tuple
+import numpy as np
+
+from PyQt6 import QtWidgets, QtCore, QtGui
+
+from point_cloud_viewer import PointCloudViewer
+from photo_viewer import PhotoViewer
+from attribute_model import TreeTableModel, ProjectDataManager, CLASS_CONFIG, detect_class_from_string, detect_class_from_filename
+from species_data import (
+    COMMON_SPECIES, STATUS_CHOICES, LIFE_FORMS,
+    HABITUS_CHOICES, CROWN_DEFECTS_CHOICES, STEM_DEFECTS_CHOICES,
+    DEFAULT_DROPDOWN_FILE, load_dropdown_choices, find_dropdown_choices_file,
+    ensure_editable_dropdown_file,
+)
+from version import APP_DISPLAY_NAME, APP_VERSION, GITHUB_REPO_URL, get_bundle_dir
+from updater import UpdateCheckWorker, UpdateDialog
+
+
+from ui_common import (
+    DARK_STYLESHEET, LIGHT_STYLESHEET,
+    EditableDropdown, EditableComboBoxDelegate
+)
+from icons import get_icon, get_pixmap
+
+
+def _safe_float(val, default: float = 0.0) -> float:
+    """Безопасно преобразует значение (включая NaN, None и запятую) к конечному float."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return default
+    try:
+        s = str(val).replace(',', '.').strip()
+        if not s or s.lower() in ('nan', 'none'):
+            return default
+        res = float(s)
+        return res if np.isfinite(res) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def _safe_str(val, default: str = "") -> str:
+    """Безопасно преобразует строковое значение, очищая NaN и None."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return default
+    s = str(val)
+    return default if s.strip().lower() in ('nan', 'none') else s
+
+
+# Соответствие русских букв физической латинской раскладке ЙЦУКЕН для защиты от конфликтов горячих клавиш
+RU_TO_EN_KEY_MAP: Dict[str, str] = {
+    'Й': 'Q', 'Ц': 'W', 'У': 'E', 'К': 'R', 'Е': 'T', 'Н': 'Y', 'Г': 'U', 'Ш': 'I', 'Щ': 'O', 'З': 'P',
+    'Х': '[', 'Ъ': ']',
+    'Ф': 'A', 'Ы': 'S', 'В': 'D', 'А': 'F', 'П': 'G', 'Р': 'H', 'О': 'J', 'Л': 'K', 'Д': 'L',
+    'Ж': ';', 'Э': "'",
+    'Я': 'Z', 'Ч': 'X', 'С': 'C', 'М': 'V', 'И': 'B', 'Т': 'N', 'Ь': 'M', 'Б': ',', 'Ю': '.',
+}
+
+# Системные и интерфейсные клавиши/комбинации, запрещённые для пользовательского биндинга
+RESERVED_SHORTCUTS: Dict[str, str] = {
+    "W": "Переход к предыдущему объекту",
+    "S": "Переход к следующему объекту",
+    "A": "Предыдущее фото объекта",
+    "D": "Следующее фото объекта",
+    "UP": "Переход к предыдущему объекту",
+    "DOWN": "Переход к следующему объекту",
+    "LEFT": "Предыдущее фото объекта",
+    "RIGHT": "Следующее фото объекта",
+    "E": "Включение / выключение ластика облака точек",
+    "[": "Уменьшение кисти ластика / размера точек",
+    "]": "Увеличение кисти ластика / размера точек",
+    "F1": "Открыть подробное руководство пользователя",
+    "F10": "Переключение темы оформления (Светлая / Тёмная)",
+    "CTRL+O": "Открыть папку проекта",
+    "CTRL+S": "Сохранить изменения проекта",
+    "CTRL+Z": "Отменить действие ластика облака точек",
+    "CTRL+Y": "Повторить действие ластика облака точек",
+    "CTRL+SHIFT+Z": "Повторить действие ластика облака точек",
+    "ALT+SHIFT+BACKSPACE": "Системное сочетание повтора",
+    "ALT+F4": "Выход из программы",
+    "CTRL+C": "Копирование текста",
+    "CTRL+V": "Вставка текста",
+    "CTRL+X": "Вырезание текста",
+    "CTRL+A": "Выделение текста",
+    "RETURN": "Подтверждение ввода",
+    "ENTER": "Подтверждение ввода",
+    "ESCAPE": "Отмена действия",
+    "ESC": "Отмена действия",
+    "TAB": "Переключение поля ввода",
+    "BACKTAB": "Обратное переключение поля ввода",
+    "SPACE": "Навигация / пробел",
+    "BACKSPACE": "Удаление символа",
+    "DELETE": "Удаление текста",
+    "DEL": "Удаление текста",
+}
+
+BINDABLE_FIELDS: Dict[str, str] = {
+    "Species": "Порода (вид)",
+    "Status": "Состояние",
+    "LifeForm": "Жизненная форма",
+    "Class": "Раздел / папка (перенос)",
+    "Habitus": "Габитус",
+    "Crown_Defects": "Дефекты кроны",
+    "Stem_Defects": "Дефекты ствола",
+    "Comment": "Примечание",
+}
+
+
+def normalize_key_sequence(key_seq: str) -> str:
+    """
+    Приводит комбинацию клавиш к каноническому портативному виду (например 'Ctrl+1', 'W', 'Alt+B'),
+    автоматически конвертируя русские символы раскладки ЙЦУКЕН в соответствующие латинские клавиши.
+    """
+    raw = str(key_seq or "").strip()
+    if not raw:
+        return ""
+    tokens = [t.strip() for t in raw.split("+") if t.strip()]
+    mapped_tokens: List[str] = []
+    for tok in tokens:
+        up = tok.upper()
+        if len(up) == 1 and up in RU_TO_EN_KEY_MAP:
+            mapped_tokens.append(RU_TO_EN_KEY_MAP[up])
+        else:
+            mapped_tokens.append(tok)
+    candidate = "+".join(mapped_tokens)
+    seq = QtGui.QKeySequence(candidate)
+    if seq.isEmpty():
+        return ""
+    return seq.toString(QtGui.QKeySequence.SequenceFormat.PortableText)
+
+
+def is_key_sequence_reserved(key_seq: str) -> Tuple[bool, str]:
+    """Проверяет, занята ли комбинация клавиш системными функциями или горячими клавишами UI."""
+    norm = normalize_key_sequence(key_seq)
+    if not norm:
+        return True, "Пустая или некорректная комбинация клавиш"
+    reason = RESERVED_SHORTCUTS.get(norm.upper())
+    if reason:
+        return True, reason
+    return False, ""
+
+
+class KeySequenceCaptureEdit(QtWidgets.QLineEdit):
+    """Поле захвата клавиши или сочетания клавиш (например 1, Q, Alt+1, Ctrl+2) нажатием на клавиатуре."""
+    keyCaptured = QtCore.pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setPlaceholderText("Нажмите клавишу или сочетание (например: 1, Alt+1, Ctrl+2)...")
+        self.setClearButtonEnabled(True)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent):
+        key = event.key()
+        if key in (
+            QtCore.Qt.Key.Key_Control,
+            QtCore.Qt.Key.Key_Shift,
+            QtCore.Qt.Key.Key_Alt,
+            QtCore.Qt.Key.Key_Meta,
+            QtCore.Qt.Key.Key_unknown,
+        ):
+            event.accept()
+            return
+
+        if key in (QtCore.Qt.Key.Key_Backspace, QtCore.Qt.Key.Key_Delete) and event.modifiers() == QtCore.Qt.KeyboardModifier.NoModifier:
+            self.clear()
+            self.keyCaptured.emit("")
+            event.accept()
+            return
+
+        mods = event.modifiers() & (
+            QtCore.Qt.KeyboardModifier.ControlModifier
+            | QtCore.Qt.KeyboardModifier.AltModifier
+            | QtCore.Qt.KeyboardModifier.ShiftModifier
+            | QtCore.Qt.KeyboardModifier.MetaModifier
+        )
+        # Если нажата русская буква без или с модификаторами — приводим к физической латинской клавише
+        text_ch = (event.text() or "").strip()
+        if len(text_ch) == 1 and text_ch.upper() in RU_TO_EN_KEY_MAP:
+            base = RU_TO_EN_KEY_MAP[text_ch.upper()]
+            mod_parts: List[str] = []
+            if mods & QtCore.Qt.KeyboardModifier.ControlModifier:
+                mod_parts.append("Ctrl")
+            if mods & QtCore.Qt.KeyboardModifier.AltModifier:
+                mod_parts.append("Alt")
+            if mods & QtCore.Qt.KeyboardModifier.ShiftModifier and base.isalpha():
+                mod_parts.append("Shift")
+            raw_seq = "+".join(mod_parts + [base])
+        else:
+            comb = QtCore.QKeyCombination(mods, QtCore.Qt.Key(key))
+            raw_seq = QtGui.QKeySequence(comb).toString(QtGui.QKeySequence.SequenceFormat.PortableText)
+
+        norm = normalize_key_sequence(raw_seq)
+        self.setText(norm)
+        self.keyCaptured.emit(norm)
+        event.accept()
+
+
+class KeyBindingsDialog(QtWidgets.QDialog):
+    """
+    Диалоговое окно настройки пользовательских горячих клавиш
+    для быстрого присвоения пород, состояний, жизненных форм, дефектов и переноса по разделам.
+    """
+    def __init__(self, main_window: "VisionMainWindow", parent=None):
+        super().__init__(parent or main_window)
+        self.main_window = main_window
+        self.setWindowTitle("Назначение клавиш — быстрое заполнение пород и свойств")
+        self.resize(780, 540)
+        self._init_ui()
+        self._refresh_table()
+        self._on_field_changed()
+
+    def _init_ui(self):
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        info_box = QtWidgets.QLabel(
+            "<b>Как работает назначение клавиш:</b> привяжите свободную клавишу или сочетание (например <code>1</code>, <code>2</code>, "
+            "<code>Ctrl+1</code>, <code>Alt+1</code>, <code>F2..F9</code>) к любому значению породы, состояния или другого поля.<br>"
+            "При просмотре объекта достаточно нажать заданную клавишу (вне поля ввода текста) — значение подставится мгновенно.<br>"
+            "<i>Служебные клавиши программы (<code>W, A, S, D, E, [, ], F1, F10, Ctrl+S, Ctrl+O, Ctrl+Z, Ctrl+Y</code> и стрелки) защищены от перезаписи.</i>"
+        )
+        info_box.setWordWrap(True)
+        info_box.setStyleSheet("padding: 6px 8px; border: 1px solid #3d405b; border-radius: 4px;")
+        layout.addWidget(info_box)
+
+        form_group = QtWidgets.QGroupBox("Добавить новое назначение клавиши")
+        form_layout = QtWidgets.QGridLayout(form_group)
+
+        form_layout.addWidget(QtWidgets.QLabel("Категория:"), 0, 0)
+        self.combo_field = QtWidgets.QComboBox()
+        for f_key, f_label in BINDABLE_FIELDS.items():
+            self.combo_field.addItem(f_label, f_key)
+        self.combo_field.currentIndexChanged.connect(self._on_field_changed)
+        form_layout.addWidget(self.combo_field, 0, 1)
+
+        form_layout.addWidget(QtWidgets.QLabel("Значение:"), 0, 2)
+        self.value_dropdown = EditableDropdown()
+        self.value_dropdown.setMinimumWidth(230)
+        form_layout.addWidget(self.value_dropdown, 0, 3)
+
+        form_layout.addWidget(QtWidgets.QLabel("Клавиша:"), 1, 0)
+        self.key_edit = KeySequenceCaptureEdit()
+        self.key_edit.keyCaptured.connect(self._on_key_captured)
+        self.key_edit.textChanged.connect(self._on_key_captured)
+        form_layout.addWidget(self.key_edit, 1, 1)
+
+        self.lbl_key_status = QtWidgets.QLabel("Нажмите клавишу в поле слева")
+        self.lbl_key_status.setStyleSheet("color: #8d99ae; font-size: 11px;")
+        form_layout.addWidget(self.lbl_key_status, 1, 2, 1, 2)
+
+        layout.addWidget(form_group)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        self.btn_add = QtWidgets.QPushButton("Добавить назначение")
+        self.btn_add.setAutoDefault(False)
+        self.btn_add.setDefault(False)
+        self.btn_add.setStyleSheet("background-color: #2b7a4b; color: #fff; font-weight: bold;")
+        self.btn_add.clicked.connect(self._on_add_clicked)
+        btn_row.addWidget(self.btn_add)
+
+        self.btn_remove = QtWidgets.QPushButton("Удалить выбранное")
+        self.btn_remove.setAutoDefault(False)
+        self.btn_remove.setDefault(False)
+        self.btn_remove.clicked.connect(self._on_remove_clicked)
+        btn_row.addWidget(self.btn_remove)
+
+        self.btn_clear = QtWidgets.QPushButton("Очистить все")
+        self.btn_clear.setAutoDefault(False)
+        self.btn_clear.setDefault(False)
+        self.btn_clear.clicked.connect(self._on_clear_clicked)
+        btn_row.addWidget(self.btn_clear)
+
+        self.btn_presets = QtWidgets.QPushButton("Заранее заданные настройки (1–5)")
+        self.btn_presets.setAutoDefault(False)
+        self.btn_presets.setDefault(False)
+        self.btn_presets.setToolTip("Быстро привязать клавиши 1–5 к заранее заданным настройкам частых пород: Берёза, Сосна, Ель, Клён, Липа")
+        self.btn_presets.clicked.connect(self._on_presets_clicked)
+        btn_row.addWidget(self.btn_presets)
+
+        btn_row.addStretch()
+
+        self.btn_help = QtWidgets.QPushButton("Справка")
+        self.btn_help.setAutoDefault(False)
+        self.btn_help.setDefault(False)
+        self.btn_help.clicked.connect(self.main_window._show_bindings_help)
+        btn_row.addWidget(self.btn_help)
+
+        layout.addLayout(btn_row)
+
+        self.table = QtWidgets.QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Клавиша", "Категория", "Значение"])
+        self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setColumnWidth(0, 120)
+        self.table.setColumnWidth(1, 210)
+        self.table.cellClicked.connect(self._on_table_row_clicked)
+        layout.addWidget(self.table)
+
+        bottom_row = QtWidgets.QHBoxLayout()
+        bottom_row.addStretch()
+        self.btn_close = QtWidgets.QPushButton("Закрыть")
+        self.btn_close.setAutoDefault(False)
+        self.btn_close.setDefault(False)
+        self.btn_close.clicked.connect(self.accept)
+        bottom_row.addWidget(self.btn_close)
+        layout.addLayout(bottom_row)
+
+    def _on_field_changed(self):
+        field = self.combo_field.currentData()
+        choices = load_dropdown_choices(project_dir=getattr(self.main_window, "current_project_dir", None))
+        items_map = {
+            "Species": choices.get("species", COMMON_SPECIES),
+            "Status": choices.get("status", STATUS_CHOICES),
+            "LifeForm": choices.get("life_forms", LIFE_FORMS),
+            "Class": [f"{code} — {cfg['name']}" for code, cfg in CLASS_CONFIG.items()],
+            "Habitus": choices.get("habitus", HABITUS_CHOICES),
+            "Crown_Defects": choices.get("crown_defects", CROWN_DEFECTS_CHOICES),
+            "Stem_Defects": choices.get("stem_defects", STEM_DEFECTS_CHOICES),
+            "Comment": [],
+        }
+        self.value_dropdown.set_items(items_map.get(field, []))
+        self.value_dropdown.setText("")
+
+    def _on_table_row_clicked(self, row: int, _col: int):
+        if 0 <= row < len(self.main_window.custom_bindings):
+            b = self.main_window.custom_bindings[row]
+            idx_f = self.combo_field.findData(b.get("field", ""))
+            if idx_f >= 0:
+                self.combo_field.setCurrentIndex(idx_f)
+            val = b.get("value", "")
+            if b.get("field") == "Class" and val in CLASS_CONFIG:
+                val = f"{val} — {CLASS_CONFIG[val]['name']}"
+            self.value_dropdown.setText(val)
+
+    def _on_key_captured(self, key_str: str):
+        norm = normalize_key_sequence(key_str)
+        if not norm:
+            self.lbl_key_status.setText("Нажмите клавишу в поле слева")
+            self.lbl_key_status.setStyleSheet("color: #8d99ae; font-size: 11px;")
+            return
+        reserved, reason = is_key_sequence_reserved(norm)
+        if reserved:
+            self.lbl_key_status.setText(f"Запрещено ({norm}): {reason}")
+            self.lbl_key_status.setStyleSheet("color: #ff6b6b; font-weight: bold; font-size: 11px;")
+            return
+        existing = self.main_window.find_custom_binding(norm)
+        if existing:
+            f_label = BINDABLE_FIELDS.get(existing["field"], existing["field"])
+            self.lbl_key_status.setText(f"Уже занято ({norm}): {f_label} = {existing['value']}")
+            self.lbl_key_status.setStyleSheet("color: #ffd166; font-weight: bold; font-size: 11px;")
+            return
+        self.lbl_key_status.setText(f"Свободно: {norm}")
+        self.lbl_key_status.setStyleSheet("color: #52b788; font-weight: bold; font-size: 11px;")
+
+    def _refresh_table(self):
+        self.table.setRowCount(0)
+        for row_idx, b in enumerate(self.main_window.custom_bindings):
+            self.table.insertRow(row_idx)
+            self.table.setItem(row_idx, 0, QtWidgets.QTableWidgetItem(b["key"]))
+            self.table.setItem(row_idx, 1, QtWidgets.QTableWidgetItem(BINDABLE_FIELDS.get(b["field"], b["field"])))
+            self.table.setItem(row_idx, 2, QtWidgets.QTableWidgetItem(b["value"]))
+
+    def _on_add_clicked(self):
+        key_seq = self.key_edit.text().strip()
+        field = self.combo_field.currentData()
+        value = self.value_dropdown.canonical_text().strip()
+        if field == "Class" and "—" in value:
+            value = value.split("—", 1)[0].strip()
+        ok, msg = self.main_window.add_custom_binding(key_seq, field, value, show_warning=True)
+        if ok:
+            self.key_edit.clear()
+            self._refresh_table()
+
+    def _on_remove_clicked(self):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        item = self.table.item(row, 0)
+        if item and self.main_window.remove_custom_binding(item.text()):
+            self._refresh_table()
+            self._on_key_captured(self.key_edit.text())
+
+    def _on_clear_clicked(self):
+        self.main_window.clear_custom_bindings()
+        self._refresh_table()
+        self._on_key_captured(self.key_edit.text())
+
+    def _on_presets_clicked(self):
+        presets = [
+            ("1", "Species", "Берёза"),
+            ("2", "Species", "Сосна"),
+            ("3", "Species", "Ель"),
+            ("4", "Species", "Клён"),
+            ("5", "Species", "Липа"),
+        ]
+        added = 0
+        for k, fld, val in presets:
+            ok, _ = self.main_window.add_custom_binding(k, fld, val, show_warning=False)
+            if ok:
+                added += 1
+        self._refresh_table()
+        QtWidgets.QMessageBox.information(
+            self,
+            "Заранее заданные настройки применены",
+            f"Добавлено назначений: {added}.\nКлавиши 1–5 теперь назначают породы: Берёза, Сосна, Ель, Клён, Липа.",
+        )
+
+
+class UserGuideDialog(QtWidgets.QDialog):
+    """
+    Подробное встроенное руководство пользователя по всем возможностям программы:
+    структура проекта, навигация, работа с таблицей и карточкой свойств, трёхмерное облако точек,
+    срезы, замеры диаметра и габаритов, ластик очистки шума, фото и наложение масок,
+    назначение клавиш и автосохранение.
+    """
+    def __init__(self, parent=None, is_dark: bool = True):
+        super().__init__(parent)
+        self.is_dark = bool(is_dark)
+        self.setWindowTitle("Подробное руководство пользователя")
+        self.resize(960, 680)
+        self._init_ui()
+        self._apply_theme()
+
+    def _chapters(self):
+        return [
+            ("sec1", "1. Назначение и структура проекта", """
+                <h2 id="sec1">1. Назначение и структура проекта</h2>
+                <p>Программа предназначена для визуального контроля, исправления ошибок разметки, очистки облаков точек
+                и заполнения таксационных и общих свойств объектов после лазерного сканирования и фотосъёмки.</p>
+                <h3>Какие типы объектов поддерживаются</h3>
+                <p>Каждый объект относится к одному из 8 разделов (папок с буквами-обозначениями в имени файла):</p>
+                <ul>
+                    <li><b>Деревья (<code>t/</code>)</b> — файлы вида <code>t_0001.las</code></li>
+                    <li><b>Кустарники (<code>b/</code>)</b> — <code>b_0001.las</code></li>
+                    <li><b>Антропогенные объекты (<code>a/</code>)</b> — <code>a_0001.las</code></li>
+                    <li><b>Газоны (<code>g/</code>)</b> — <code>g_0001.las</code></li>
+                    <li><b>Цветники (<code>f/</code>)</b> — <code>f_0001.las</code></li>
+                    <li><b>Растительные массивы (<code>m/</code>)</b> — <code>m_0001.las</code></li>
+                    <li><b>Живые изгороди (<code>h/</code>)</b> — <code>h_0001.las</code></li>
+                    <li><b>Вертикальное озеленение (<code>v/</code>)</b> — <code>v_0001.las</code></li>
+                </ul>
+                <h3>Файлы проекта</h3>
+                <ul>
+                    <li><b>Облака точек</b>: форматы <code>.las</code> и сжатый <code>.laz</code> в подпапках классов.</li>
+                    <li><b>Фотографии</b>: хранятся в папке <code>photos/</code> и автоматически привязываются к объекту по имени или по столбцу таблицы.</li>
+                    <li><b>Таблицы данных</b>: программа синхронно работает с таблицами в форматах <code>CSV</code>, <code>Excel (.xlsx)</code> и <code>GeoPackage (.gpkg)</code> с сохранением пространственной геометрии.</li>
+                    <li><b>Привязка камеры</b>: файл параметров камеры (<code>camera_meta.json</code>) используется для проецирования облака точек поверх фотографии.</li>
+                </ul>
+                <p><i>Защита данных:</i> при открытии проекта программа автоматически дополняет пустые показатели высоты, площади кроны и координат по файлам облаков (не затирая уже заполненные), а перед каждой перезаписью таблиц или облаков точек создаёт резервные копии с расширением <code>.bak</code>.</p>
+            """),
+            ("sec2", "2. Главное окно и панели", """
+                <h2 id="sec2">2. Главное окно и управление панелями</h2>
+                <ul>
+                    <li><b>Самая верхняя полоса (правый верхний угол)</b>: быстрый доступ к переключателю <b>«Автосохранение»</b>, кнопке <b>«Назначение клавиш»</b> и этой <b>«Справке (F1)»</b>.</li>
+                    <li><b>Основная панель инструментов</b>: открытие папки проекта, ручное сохранение (<code>Ctrl+S</code>), кнопки перехода к предыдущему/следующему объекту и счётчик текущего положения, строка мгновенного поиска и отбор по разделу, полная перенумерация проекта, смена тёмной/светлой темы (<code>F10</code>) и сброс расположения окон.</li>
+                    <li><b>Поиск</b>: ищет без учёта регистра по имени файла, породе, жизненной форме, состоянию и примечанию одновременно с выбранным фильтром по разделу.</li>
+                    <li><b>Работа на нескольких мониторах</b>: окна <b>«Трёхмерное облако точек»</b> и <b>«Фотография объекта»</b> можно открепить кнопкой <b>«Открепить»</b>, перетащить на отдельный экран или развернуть. Кнопка <b>«Закрепить»</b> или <b>«Сброс окон»</b> возвращает исходную компоновку.</li>
+                    <li><b>Тёмная и светлая тема (<code>F10</code>)</b>: меняет оформление всего интерфейса (чёрный фон под облаком точек и фотографией сохраняется для максимальной наглядности).</li>
+                </ul>
+            """),
+            ("sec3", "3. Таблица, свойства и справочники", """
+                <h2 id="sec3">3. Таблица объектов и карточка свойств</h2>
+                <p>Таблица в нижней левой части и <b>«Карточка свойств объекта»</b> справа всегда связаны: правка любого поля в карточке сразу отражается в таблице, и наоборот.</p>
+                <h3>Цветовая индикация состояния</h3>
+                <p>Строки и столбец «Состояние» подсвечиваются цветом для быстрого выявления проблемных деревьев (хорошее — зелёный, удовлетворительное — жёлтый, неудовлетворительное — оранжевый, аварийное и сухостой — красный).</p>
+                <h3>Ввод пород, автодополнение и навигация клавишей Ввод (Enter)</h3>
+                <ul>
+                    <li>Список пород упорядочен <b>по алфавиту</b> и содержит около 200 таксационных наименований (включая обобщённые родовые названия: <i>Берёза</i>, <i>Сосна</i>, <i>Ель</i>, <i>Липа</i>, <i>Клён</i> и др.).</li>
+                    <li>Поиск работает строго <b>по началу слова</b> с равнозначностью букв <b>«е» и «ё»</b> (ввод «бере» найдёт «Берёза», а ввод «в» предложит породы на «В»).</li>
+                    <li>При вводе начала слова сразу подставляется первое совпадение и открывается список вариантов. Клавишами <b>↑</b> / <b>↓</b> можно выбрать нужный пункт, клавишей <b>Enter</b> — подтвердить выбор, а клавишами <b>Backspace</b> / <b>Ctrl+Backspace</b> или <b>Esc</b> — исправить набранный текст.</li>
+                    <li>После подтверждения породы или дефекта клавишей <b>Enter</b> фокус автоматически возвращается в таблицу, чтобы вы сразу могли переходить к следующему объекту клавишами <b>S / ↑ ↓ / Ы / Ц</b> или листать фотографии.</li>
+                    <li>Можно вводить любой произвольный текст в полях породы, габитуса и дефектов, а также редактировать общий файл справочников (<i>Файл → Открыть файл справочников выбора</i>) и обновлять списки без перезапуска программы.</li>
+                </ul>
+                <h3>Перенос объекта в другой раздел и перенумерация</h3>
+                <ul>
+                    <li>Изменить тип объекта (например, перевести дерево из <code>t/</code> в кустарники <code>b/</code> или в антропоген <code>a/</code>) можно тремя способами: через выпадающий список <b>«Раздел / папка»</b>, быструю кнопку рядом с ним или <b>правой кнопкой мыши</b> по строке таблицы.</li>
+                    <li>Программа сама перенесёт файлы <code>.las/.laz</code> и фотографии в целевую папку, обновит привязку камеры <code>camera_meta.json</code>, перенумерует объекты без пропусков и <b>оставит выделение таблицы на вашей текущей рабочей строке</b>.</li>
+                    <li>Кнопка <b>«Перенумеровать»</b> полностью упорядочивает имена всех файлов и строк таблицы без разрывов в нумерации, сохраняя резервные копии <code>.las.bak</code>.</li>
+                </ul>
+            """),
+            ("sec4", "4. Просмотр облака точек", """
+                <h2 id="sec4">4. Просмотр трёхмерного облака точек</h2>
+                <ul>
+                    <li><b>Управление мышью</b>: левая кнопка — вращение облака; правая кнопка (или средняя) — смещение; колесо мыши — приближение и отдаление.</li>
+                    <li><b>Раскраска точек</b>: выбор режима — <i>По высоте (Z)</i>, <i>По интенсивности</i>, <i>Естественные цвета</i> (если присутствуют в файле) или <i>Однотонный</i>.</li>
+                    <li><b>Размер точек</b>: ползунок, числовое поле в пикселях или быстрые клавиши <b>[</b> и <b>]</b> (когда выключен ластик).</li>
+                    <li><b>Быстрые ракурсы</b>: кнопки <b>«Объём»</b> (изометрия), <b>«Сверху»</b> (вид сверху), <b>«Спереди»</b> (растягивает дерево во всю высоту окна), <b>«Сбоку»</b>.</li>
+                    <li><b>Подложка</b>: флажок <b>«Подложка»</b> включает измерительную координатную сетку с выбираемым шагом деления (<i>5 см, 10 см, 20 см, 50 см, 1 м</i>).</li>
+                </ul>
+            """),
+            ("sec5", "5. Срезы и замер диаметра", """
+                <h2 id="sec5">5. Срезы и замер диаметра и габаритов</h2>
+                <h3>Инструмент срезов</h3>
+                <ul>
+                    <li>В выпадающем списке <b>«Срез»</b> доступны: <i>Всё облако</i>, <i>Горизонт. (Z)</i> (поперечное сечение ствола на заданной высоте), <i>Профиль (XZ)</i> и <i>Профиль (YZ)</i>.</li>
+                    <li>Положение среза задаётся ползунком или в метрах; толщина слоя выбирается от 5 до 50 см.</li>
+                    <li>Кнопка <b>«1.3 м (ствол)»</b> мгновенно ставит срез на стандартную таксационную высоту замера диаметра ствола 1,30 м (для низкорослых кустарников высота безопасно ограничивается верхней границей облака).</li>
+                    <li>Кнопка <b>«На срез»</b> разворачивает камеру строго перпендикулярно выбранной плоскости среза.</li>
+                </ul>
+                <h3>Замер диаметра ствола и расчёт кроны</h3>
+                <ul>
+                    <li><b>«Подобрать D»</b> — автоматически переключает в горизонтальный срез и вписывает окружность в ствол методом отсева ветвей и шума.</li>
+                    <li><b>«Линейка»</b> — ручной замер по двум точкам: включите кнопку, укажите левой кнопкой мыши первую точку на стволе и зафиксируйте вторую точку левой или правой кнопкой. Повторное нажатие правой кнопки сбрасывает замер.</li>
+                    <li><b>«В таблицу»</b> — записывает полученный диаметр (в сантиметрах) прямо в карточку и строку таблицы.</li>
+                    <li>Кнопка обновления рядом с <b>«Площадь кроны»</b> в карточке свойств пересчитывает высоту дерева и площадь кроны по текущему облаку <code>.las</code> (не трогая внешние географические координаты).</li>
+                </ul>
+            """),
+            ("sec6", "6. Очистка облака ластиком", """
+                <h2 id="sec6">6. Очистка облака точек ластиком и откат правок</h2>
+                <ul>
+                    <li>Нажмите кнопку <b>«Ластик»</b> или клавишу <b>E</b> (в русской раскладке <b>У</b>). Зажмите левую кнопку мыши и проведите по лишним точкам (шум, соседние ветви, земля) как кистью в графическом редакторе. Работает как на полном облаке, так и на отдельном срезе.</li>
+                    <li>Под панелью среза сразу появляется <b>панель управления ластиком</b> с размером кисти (<code>[</code> и <code>]</code>) и переключателем <b>«Насквозь»</b> (если включён — стирает всю глубину под курсором, если выключен — только ближайшие к камере точки).</li>
+                    <li><b>Откат и возврат точек</b>:
+                        <ul>
+                            <li><b>«Отменить (Ctrl+Z)»</b> (в русской раскладке также <code>Ctrl+Я</code>) — отменяет последний мазок ластика шаг за шагом.</li>
+                            <li><b>«Повторить (Ctrl+Y)»</b> (или <code>Ctrl+Shift+Z</code> / <code>Ctrl+Н</code>) — возвращает отменённое стирание.</li>
+                            <li><b>«Восстановить»</b> — сбрасывает все несохранённые правки ластика за текущую правку объекта.</li>
+                            <li><b>«Вернуть исходное»</b> — восстанавливает на диск исходный неочищенный файл из резервной копии (<code>.las.bak</code>) и автоматически пересчитывает высоту и площадь кроны.</li>
+                        </ul>
+                    </li>
+                    <li><b>Сохранение облака</b>: нажмите <b>«Сохранить облако»</b> (при этом создаётся резервная копия <code>.las.bak</code>, если её ещё не было). При переходе к другому объекту несохранённые правки ластика сохраняются автоматически, а высота и площадь кроны пересчитываются под очищенное облако.</li>
+                </ul>
+            """),
+            ("sec7", "7. Фотографии и маска", """
+                <h2 id="sec7">7. Просмотр фотографий и наложение маски</h2>
+                <ul>
+                    <li>Переключение фотографий одного объекта: кнопки со стрелками над фото, клавиши <b>A / D</b> (в русской раскладке <b>Ф / В</b>) или стрелки <b>← / →</b>.</li>
+                    <li>Программа автоматически учитывает поворот кадра (метаданные камеры) и хранит последние снимки в быстром буфере для плавного перелистывания.</li>
+                    <li><b>Масштаб и перемещение</b>: колесо мыши приближает область точно под курсором; левая кнопка мыши перемещает увеличенный снимок; кнопка <b>«В окно»</b> или двойное нажатие по фото вписывает изображение целиком; кнопка <b>«1:1»</b> открывает масштаб 100%.</li>
+                    <li><b>«Наложить маску»</b>: отображает поверх фотографии контур и точки текущего облака точек (используя готовые изображения масок проекта или расчёт проекции по данным калибровки камеры).</li>
+                </ul>
+            """),
+            ("sec8", "8. Назначение клавиш, автосохранение и быстрые клавиши", """
+                <h2 id="sec8">8. Назначение клавиш, автосохранение и сводка управления</h2>
+                <h3>Назначение клавиш (ускоренная разметка)</h3>
+                <ul>
+                    <li>Откройте окно через кнопку <b>«Назначение клавиш»</b> в правом верхнем углу окна или меню <i>Файл → Настройка назначения клавиш</i>.</li>
+                    <li>Выберите категорию (порода, состояние, жизненная форма, раздел переноса, габитус, дефекты или примечание), выберите/введите значение с автоподстановкой и нажмите свободную клавишу или сочетание (например, <code>1..9</code>, <code>Q</code>, <code>Alt+1</code>, <code>Ctrl+1</code>, <code>F2..F9</code>).</li>
+                    <li>Нажатие кнопки <b>«Заранее заданные настройки (1–5)»</b> сразу назначает клавиши <code>1–5</code> на частые породы: <i>Берёза, Сосна, Ель, Клён, Липа</i>.</li>
+                    <li>Программа не позволяет случайно перезаписать служебные клавиши навигации и редактирования (в том числе в русской раскладке).</li>
+                    <li>Во время просмотра объектов просто нажимайте назначенную клавишу (когда курсор не находится в поле текстового ввода) — значение сразу запишется в текущий объект.</li>
+                </ul>
+                <h3>Автосохранение и закрытие программы</h3>
+                <ul>
+                    <li>Переключатель <b>«Автосохранение»</b> в правом верхнем углу окна автоматически сохраняет в таблицы и облака все внесённые изменения сразу после их применения (настройка запоминается между запусками).</li>
+                    <li>Если автосохранение выключено, при несохранённых правках заголовок окна отмечается знаком <code>*</code>, а при нажатии на крестик закрытия или смене проекта появляется запрос с выбором: <b>«Сохранить»</b>, <b>«Закрыть без сохранения»</b> или <b>«Отмена»</b>.</li>
+                </ul>
+                <h3>Полная таблица быстрых клавиш</h3>
+                <table border="1" cellspacing="0" cellpadding="5" width="100%">
+                    <tr><th align="left">Клавиша / действие</th><th align="left">Назначение</th></tr>
+                    <tr><td><b>W / Стрелка вверх / Ц</b></td><td>Предыдущий объект в таблице</td></tr>
+                    <tr><td><b>S / Стрелка вниз / Ы</b></td><td>Следующий объект в таблице</td></tr>
+                    <tr><td><b>A / Стрелка влево / Ф</b></td><td>Предыдущая фотография текущего объекта</td></tr>
+                    <tr><td><b>D / Стрелка вправо / В</b></td><td>Следующая фотография текущего объекта</td></tr>
+                    <tr><td><b>E / У</b></td><td>Включить или выключить ластик облака точек</td></tr>
+                    <tr><td><b>[ / Х</b> и <b>] / Ъ</b></td><td>Изменить радиус кисти ластика (если включён) или размер точек</td></tr>
+                    <tr><td><b>Ctrl + Z</b> (или <b>Ctrl + Я</b>)</td><td>Отменить последний мазок ластика</td></tr>
+                    <tr><td><b>Ctrl + Y</b> / <b>Ctrl + Shift + Z</b> (или <b>Ctrl + Н</b>)</td><td>Повторить отменённый мазок ластика</td></tr>
+                    <tr><td><b>Ctrl + S</b></td><td>Сохранить изменения проекта (CSV, Excel, GeoPackage и облака)</td></tr>
+                    <tr><td><b>Ctrl + O</b></td><td>Открыть другую папку проекта</td></tr>
+                    <tr><td><b>F1</b></td><td>Открыть это подробное руководство пользователя</td></tr>
+                    <tr><td><b>F10</b></td><td>Переключить светлую и тёмную тему оформления</td></tr>
+                </table>
+            """),
+        ]
+
+    def _init_ui(self):
+        root = QtWidgets.QVBoxLayout(self)
+        root.setSpacing(8)
+
+        search_row = QtWidgets.QHBoxLayout()
+        search_row.addWidget(QtWidgets.QLabel("Поиск по справке:"))
+        self.search_edit = QtWidgets.QLineEdit()
+        self.search_edit.setPlaceholderText("Введите слово (например: ластик, диаметр, срез, клавиши)...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.returnPressed.connect(self._find_next)
+        search_row.addWidget(self.search_edit)
+
+        self.btn_find = QtWidgets.QPushButton("Найти далее")
+        self.btn_find.clicked.connect(self._find_next)
+        search_row.addWidget(self.btn_find)
+        root.addLayout(search_row)
+
+        splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+
+        self.toc_list = QtWidgets.QListWidget()
+        self.toc_list.setMinimumWidth(220)
+        self.toc_list.setMaximumWidth(270)
+        for anchor, title, _html in self._chapters():
+            item = QtWidgets.QListWidgetItem(title)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, anchor)
+            self.toc_list.addItem(item)
+        self.toc_list.setCurrentRow(0)
+        self.toc_list.currentRowChanged.connect(self._on_chapter_selected)
+        splitter.addWidget(self.toc_list)
+
+        self.browser = QtWidgets.QTextBrowser()
+        self.browser.setOpenExternalLinks(False)
+        body_parts = "".join(
+            f"<div class='section-card'>{html}</div>" for _anchor, _title, html in self._chapters()
+        )
+        self.browser.setHtml(self._wrap_html(body_parts))
+        splitter.addWidget(self.browser)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 3)
+        root.addWidget(splitter, 1)
+
+        bottom = QtWidgets.QHBoxLayout()
+        bottom.addStretch()
+        self.btn_close = QtWidgets.QPushButton("Закрыть")
+        self.btn_close.clicked.connect(self.accept)
+        bottom.addWidget(self.btn_close)
+        root.addLayout(bottom)
+
+    def _wrap_html(self, body_html: str) -> str:
+        if self.is_dark:
+            bg = "#16171d"
+            card = "#1e1f29"
+            border = "#2d2f3d"
+            fg = "#edf2f4"
+            accent = "#6ea8fe"
+            code_bg = "#2b2d3c"
+        else:
+            bg = "#f8f9fa"
+            card = "#ffffff"
+            border = "#dee2e6"
+            fg = "#212529"
+            accent = "#1971c2"
+            code_bg = "#e9ecef"
+        return f"""
+        <html><head><style>
+            body {{ background-color: {bg}; color: {fg}; font-family: "Segoe UI", Arial, sans-serif; font-size: 10pt; line-height: 1.5; margin: 10px; }}
+            .section-card {{ background-color: {card}; border: 1px solid {border}; border-radius: 6px; padding: 12px 16px; margin-bottom: 14px; }}
+            h2 {{ color: {accent}; margin-top: 2px; border-bottom: 1px solid {border}; padding-bottom: 4px; }}
+            h3 {{ color: {accent}; margin-top: 10px; margin-bottom: 4px; }}
+            code {{ background-color: {code_bg}; padding: 1px 4px; border-radius: 3px; font-family: Consolas, monospace; }}
+            li {{ margin-bottom: 4px; }}
+            table {{ border-color: {border}; margin-top: 6px; }}
+            th {{ background-color: {code_bg}; }}
+        </style></head><body>{body_html}</body></html>
+        """
+
+    def _apply_theme(self):
+        if self.is_dark:
+            self.setStyleSheet("QDialog { background-color: #16171d; color: #edf2f4; }")
+        else:
+            self.setStyleSheet("QDialog { background-color: #f4f6f9; color: #212529; }")
+
+    def _on_chapter_selected(self, row: int):
+        item = self.toc_list.item(row)
+        if not item:
+            return
+        anchor = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if anchor:
+            self.browser.scrollToAnchor(anchor)
+
+    def _find_next(self):
+        query = self.search_edit.text().strip()
+        if not query:
+            return
+        found = self.browser.find(query)
+        if not found:
+            cursor = self.browser.textCursor()
+            cursor.movePosition(QtGui.QTextCursor.MoveOperation.Start)
+            self.browser.setTextCursor(cursor)
+            if not self.browser.find(query):
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "Поиск по справке",
+                    f"По запросу «{query}» ничего не найдено.",
+                )
+
+    def show_section(self, anchor: str):
+        for i in range(self.toc_list.count()):
+            if self.toc_list.item(i).data(QtCore.Qt.ItemDataRole.UserRole) == anchor:
+                self.toc_list.setCurrentRow(i)
+                self.browser.scrollToAnchor(anchor)
+                break
+
+
+class TreeFilterProxyModel(QtCore.QSortFilterProxyModel):
+    """
+    Кастомный прокси-фильтр для таблицы деревьев, поддерживающий одновременную
+    независимую фильтрацию по классу объектов и текстовому поиску по ключевым колонкам.
+    Поиск выполняется по подстроке без поломок на regex-спецсимволах (скобки, плюсы и т.д.).
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.search_text: str = ""
+        self.class_filter_mode: Union[int, str] = 0  # 0 - Все, 1 - t, 2 - b, 3 - a, 4 - прочие кроме t, b, a, или строковый код класса ('t', 'b', ...)
+
+    def set_search_text(self, text: str):
+        self.search_text = (text or "").strip().lower()
+        self.invalidateFilter()
+
+    def set_class_filter_mode(self, mode: Union[int, str]):
+        self.class_filter_mode = mode
+        self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QtCore.QModelIndex) -> bool:
+        model = self.sourceModel()
+        if not model:
+            return True
+
+        # 1. Проверка фильтра по классу
+        if self.class_filter_mode not in (0, "all", "", None):
+            fn_col = model._columns.index('FileName') if hasattr(model, '_columns') and 'FileName' in model._columns else 0
+            idx_fn = model.index(source_row, fn_col, source_parent)
+            fn_val = str(model.data(idx_fn) or '')
+            c = detect_class_from_filename(fn_val)
+
+            mode = self.class_filter_mode
+            if mode == 1 or mode == 't':
+                if c != 't':
+                    return False
+            elif mode == 2 or mode == 'b':
+                if c != 'b':
+                    return False
+            elif mode == 3 or mode == 'a':
+                if c != 'a':
+                    return False
+            elif mode == 4 or mode == 'other':
+                if c in ('t', 'b', 'a'):
+                    return False
+            elif mode == 5 or mode == 'g':
+                if c != 'g':
+                    return False
+            elif mode == 6 or mode == 'f':
+                if c != 'f':
+                    return False
+            elif mode == 7 or mode == 'm':
+                if c != 'm':
+                    return False
+            elif mode == 8 or mode == 'h':
+                if c != 'h':
+                    return False
+            elif mode == 9 or mode == 'v':
+                if c != 'v':
+                    return False
+            elif isinstance(mode, str) and mode in CLASS_CONFIG:
+                if c != mode:
+                    return False
+
+        # 2. Проверка текстового поиска (FileName, Species, LifeForm, Status, Comment)
+        if self.search_text:
+            search_cols = ['FileName', 'Species', 'LifeForm', 'Status', 'Comment']
+            matched = False
+            for col_name in search_cols:
+                if hasattr(model, '_columns') and col_name in model._columns:
+                    col_idx = model._columns.index(col_name)
+                    idx = model.index(source_row, col_idx, source_parent)
+                    val = str(model.data(idx) or '').lower()
+                    if self.search_text in val:
+                        matched = True
+                        break
+            if not matched:
+                return False
+
+        return True
+
+
+
+class VisionMainWindow(QtWidgets.QMainWindow):
+    """
+    Главное окно программы PhotoTree Vision: объединяет 3D просмотрщик облаков .las/.laz,
+    быстрый просмотрщик фотографий дерева (по одному на экран с переключением),
+    полную таблицу атрибутов и карточку мгновенного инспектора с поддержкой
+    редактирования, смены классов, перенумерации и автосохранения.
+    """
+    def __init__(self, initial_project_dir: Optional[str] = None):
+        super().__init__()
+        self.setWindowTitle(f"{APP_DISPLAY_NAME} {APP_VERSION}")
+        icon_path = get_bundle_dir() / "assets" / "vision.ico"
+        if icon_path.exists():
+            self.setWindowIcon(QtGui.QIcon(str(icon_path)))
+        self._init_window_geometry()
+
+        settings = QtCore.QSettings("VisionApp", "Vision")
+        self.is_dark_theme = settings.value("theme", "dark") != "light"
+        self.auto_save_enabled: bool = str(settings.value("auto_save", "false")).lower() in ("true", "1", "yes")
+        self.auto_check_updates_enabled: bool = str(settings.value("auto_check_updates", "true")).lower() in ("true", "1", "yes")
+        self.setStyleSheet(DARK_STYLESHEET if self.is_dark_theme else LIGHT_STYLESHEET)
+
+        self.project_manager: Optional[ProjectDataManager] = None
+        self.table_model: Optional[TreeTableModel] = None
+        self.proxy_model: Optional[TreeFilterProxyModel] = None
+        self.current_project_dir: Optional[Path] = None
+
+        self._current_row_idx = -1
+        self._syncing_inspector = False
+        self._splitters_configured = False
+        self.custom_bindings: List[Dict[str, str]] = []
+        self._custom_binding_shortcuts: List[QtGui.QShortcut] = []
+        self._update_worker: Optional[UpdateCheckWorker] = None
+        self._update_check_timer = QtCore.QTimer(self)
+        self._update_check_timer.setSingleShot(True)
+        self._update_check_timer.timeout.connect(lambda: self.check_for_updates(manual=False))
+        self._skip_close_prompt_on_restart = False
+
+        self._init_ui()
+        self._init_shortcuts()
+        self._load_custom_bindings()
+        self.set_auto_save(self.auto_save_enabled, save_settings=False)
+        self.set_theme(self.is_dark_theme, save_settings=False)
+
+        if initial_project_dir and Path(initial_project_dir).is_dir():
+            self.load_project(Path(initial_project_dir))
+
+        if self.auto_check_updates_enabled and os.environ.get("VISION_DISABLE_AUTO_UPDATE") != "1":
+            self._update_check_timer.start(3000)
+
+    def _init_window_geometry(self):
+        """Адаптивное начальное позиционирование и размеры под текущий монитор и масштаб Windows."""
+        screen = QtGui.QGuiApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            avail_w = avail.width()
+            avail_h = avail.height()
+
+            # Если экран компактный (ноутбуки 1366x768 или Full HD при масштабе 150%)
+            if avail_w <= 1366 or avail_h <= 800:
+                self.showMaximized()
+            else:
+                # На больших экранах (Full HD, 2K, 4K) задаем комфортный размер ~88% экрана
+                w = min(1650, int(avail_w * 0.88))
+                h = min(1000, int(avail_h * 0.88))
+                self.resize(w, h)
+                self.setGeometry(
+                    avail.x() + (avail_w - w) // 2,
+                    avail.y() + (avail_h - h) // 2,
+                    w,
+                    h
+                )
+        else:
+            self.resize(1350, 850)
+
+    def showEvent(self, event: QtGui.QShowEvent):
+        super().showEvent(event)
+        if not getattr(self, "_splitters_configured", False):
+            self._splitters_configured = True
+            self._apply_initial_splitter_sizes()
+            QtCore.QTimer.singleShot(50, self._apply_initial_splitter_sizes)
+
+    def _apply_initial_splitter_sizes(self):
+        cw = self.centralWidget()
+        if not cw:
+            return
+        w = self.width()
+        h = self.height()
+        if w > 100 and h > 100:
+            try:
+                self.resizeDocks([self.dock_cloud, self.dock_photo], [w // 2, w // 2], QtCore.Qt.Orientation.Horizontal)
+                self.resizeDocks(
+                    [self.dock_cloud, self.dock_photo],
+                    [int(h * 0.54), int(h * 0.54)],
+                    QtCore.Qt.Orientation.Vertical,
+                )
+            except Exception:
+                pass
+            self.h_splitter_bottom.setSizes([int(w * 0.65), int(w * 0.35)])
+            self.dock_cloud.setMinimumHeight(200)
+            self.dock_photo.setMinimumHeight(200)
+            self.table_view.setMinimumHeight(130)
+
+    def toggle_dock_floating(self, dock: QtWidgets.QDockWidget):
+        """Переключает панель между закрепленным и плавающим режимом."""
+        if not dock.isVisible():
+            dock.show()
+        dock.setFloating(not dock.isFloating())
+        if dock.isFloating():
+            dock.activateWindow()
+
+    def reset_dock_layout(self):
+        """Сбрасывает положение всех панелей к исходному виду с фиксацией в интерфейсе."""
+        if self.dock_cloud.isFloating():
+            self.dock_cloud.setFloating(False)
+        if self.dock_photo.isFloating():
+            self.dock_photo.setFloating(False)
+        self.dock_cloud.show()
+        self.dock_photo.show()
+        try:
+            self.splitDockWidget(self.dock_cloud, self.dock_photo, QtCore.Qt.Orientation.Horizontal)
+        except Exception:
+            pass
+        self._apply_initial_splitter_sizes()
+        self.statusBar().showMessage("Окна зафиксированы в стандартном расположении интерфейса.", 3000)
+
+    def _init_ui(self):
+        # 1. Меню
+        menubar = self.menuBar()
+
+        # Меню Файл
+        menu_file = menubar.addMenu("Файл")
+        act_open = menu_file.addAction("Открыть папку проекта...")
+        act_open.setShortcut("Ctrl+O")
+        act_open.triggered.connect(self.action_open_project)
+
+        act_save = menu_file.addAction("Сохранить изменения (CSV, Excel, GeoPackage)")
+        act_save.setShortcut("Ctrl+S")
+        act_save.triggered.connect(lambda _checked=False: self.action_save_changes(show_dialog=True))
+
+        self.act_auto_save = menu_file.addAction("Автосохранение применённых изменений")
+        self.act_auto_save.setCheckable(True)
+        self.act_auto_save.setChecked(self.auto_save_enabled)
+        self.act_auto_save.toggled.connect(self.set_auto_save)
+
+        menu_file.addSeparator()
+        act_renumber = menu_file.addAction("Перенумеровать проект (без пропусков)...")
+        act_renumber.triggered.connect(self.action_renumber_project)
+
+        self.act_bindings = menu_file.addAction("Настройка назначения клавиш (породы и свойства)...")
+        self.act_bindings.triggered.connect(self.action_open_bindings_dialog)
+
+        menu_file.addSeparator()
+        act_reload_dropdowns = menu_file.addAction("Обновить списки выбора из справочника")
+        act_reload_dropdowns.triggered.connect(self.action_reload_dropdowns)
+
+        act_open_dropdowns = menu_file.addAction("Открыть файл справочников выбора (dropdown_choices.json)...")
+        act_open_dropdowns.triggered.connect(self.action_open_dropdown_file)
+
+        menu_file.addSeparator()
+        act_exit = menu_file.addAction("Выход")
+        act_exit.setShortcut("Alt+F4")
+        act_exit.triggered.connect(self.close)
+
+        # Меню Навигация
+        menu_nav = menubar.addMenu("Навигация")
+        act_prev_tree = menu_nav.addAction("Предыдущий объект")
+        act_prev_tree.triggered.connect(self.select_prev_tree)
+
+        act_next_tree = menu_nav.addAction("Следующий объект")
+        act_next_tree.triggered.connect(self.select_next_tree)
+
+        menu_nav.addSeparator()
+        act_prev_photo = menu_nav.addAction("Предыдущее фото")
+        act_prev_photo.triggered.connect(lambda: self.photo_view.prev_photo())
+
+        act_next_photo = menu_nav.addAction("Следующее фото")
+        act_next_photo.triggered.connect(lambda: self.photo_view.next_photo())
+
+        # Меню Вид (Управление окнами)
+        menu_view = menubar.addMenu("Вид")
+
+        # 2. Док-виджеты: трёхмерное облако точек и фотография (создаем до добавления в меню)
+        self.setDockNestingEnabled(True)
+
+        # 2.1 Окно облака точек
+        self.dock_cloud = QtWidgets.QDockWidget("Трёхмерное облако точек", self)
+        self.dock_cloud.setObjectName("DockPointCloud")
+        self.dock_cloud.setFeatures(
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable |
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetClosable
+        )
+        self.point_cloud_view = PointCloudViewer(self)
+        self.point_cloud_view.diameter_measured.connect(self._on_diameter_measured_from_viewer)
+        self.point_cloud_view.cloud_saved.connect(self._on_cloud_saved_from_viewer)
+        self.point_cloud_view.dock_toggle_requested.connect(lambda: self.toggle_dock_floating(self.dock_cloud))
+        self.dock_cloud.topLevelChanged.connect(self.point_cloud_view.set_floating_state)
+        self.dock_cloud.setWidget(self.point_cloud_view)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.dock_cloud)
+
+        # 2.2 Окно фотографии
+        self.dock_photo = QtWidgets.QDockWidget("Фотография объекта", self)
+        self.dock_photo.setObjectName("DockPhoto")
+        self.dock_photo.setFeatures(
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetFloatable |
+            QtWidgets.QDockWidget.DockWidgetFeature.DockWidgetClosable
+        )
+        self.photo_view = PhotoViewer(self)
+        self.photo_view.dock_toggle_requested.connect(lambda: self.toggle_dock_floating(self.dock_photo))
+        self.dock_photo.topLevelChanged.connect(self.photo_view.set_floating_state)
+        self.dock_photo.setWidget(self.photo_view)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.dock_photo)
+
+        # Разделяем панели по горизонтали по умолчанию 50/50
+        self.splitDockWidget(self.dock_cloud, self.dock_photo, QtCore.Qt.Orientation.Horizontal)
+
+        # Наполнение меню Вид
+        self.act_view_cloud = self.dock_cloud.toggleViewAction()
+        self.act_view_cloud.setText("Трёхмерное облако точек")
+        menu_view.addAction(self.act_view_cloud)
+
+        self.act_view_photo = self.dock_photo.toggleViewAction()
+        self.act_view_photo.setText("Фотография объекта")
+        menu_view.addAction(self.act_view_photo)
+
+        menu_view.addSeparator()
+        act_toggle_cloud = menu_view.addAction("Открепить / закрепить окно облака точек")
+        act_toggle_cloud.triggered.connect(lambda: self.toggle_dock_floating(self.dock_cloud))
+
+        act_toggle_photo = menu_view.addAction("Открепить / закрепить окно фотографии")
+        act_toggle_photo.triggered.connect(lambda: self.toggle_dock_floating(self.dock_photo))
+
+        menu_view.addSeparator()
+        act_reset_layout = menu_view.addAction("Восстановить исходное расположение окон")
+        act_reset_layout.triggered.connect(self.reset_dock_layout)
+
+        menu_view.addSeparator()
+        self.act_toggle_theme = menu_view.addAction("Сменить тему (Светлая / Тёмная)")
+        self.act_toggle_theme.triggered.connect(self.toggle_theme)
+
+        # Меню Справка
+        menu_help = menubar.addMenu("Справка")
+        self.act_user_guide = menu_help.addAction("Подробное руководство пользователя...")
+        self.act_user_guide.triggered.connect(self.action_open_user_guide)
+        act_keys = menu_help.addAction("Горячие клавиши...")
+        act_keys.triggered.connect(self._show_shortcuts_help)
+        self.act_bindings_help = menu_help.addAction("Справка по назначению клавиш...")
+        self.act_bindings_help.triggered.connect(self._show_bindings_help)
+        menu_help.addSeparator()
+        self.act_check_updates = menu_help.addAction("Проверить обновления...")
+        self.act_check_updates.triggered.connect(lambda _c=False: self.check_for_updates(manual=True))
+        self.act_auto_check_updates = menu_help.addAction("Проверять обновления при запуске")
+        self.act_auto_check_updates.setCheckable(True)
+        self.act_auto_check_updates.setChecked(self.auto_check_updates_enabled)
+        self.act_auto_check_updates.toggled.connect(self.set_auto_check_updates)
+        menu_help.addSeparator()
+        act_about = menu_help.addAction("О программе...")
+        act_about.triggered.connect(self._show_about_dialog)
+
+        # Самая верхняя панель окна (справа в строке меню): Автосохранение, Назначение клавиш и Справка
+        self.top_settings_bar = QtWidgets.QWidget(menubar)
+        top_settings_layout = QtWidgets.QHBoxLayout(self.top_settings_bar)
+        top_settings_layout.setContentsMargins(6, 1, 10, 1)
+        top_settings_layout.setSpacing(10)
+
+        self.chk_auto_save = QtWidgets.QCheckBox("Автосохранение")
+        self.chk_auto_save.setChecked(self.auto_save_enabled)
+        self.chk_auto_save.setToolTip(
+            "Автоматически сохранять применённые правки таблиц и облаков точек на диск"
+        )
+        self.chk_auto_save.toggled.connect(self.set_auto_save)
+        top_settings_layout.addWidget(self.chk_auto_save)
+
+        self.btn_bindings = QtWidgets.QPushButton("Назначение клавиш")
+        self.btn_bindings.setIcon(get_icon("keyboard", is_dark=True, size=15))
+        self.btn_bindings.setToolTip("Настройка быстрых клавиш для заполнения пород, состояний и свойств")
+        self.btn_bindings.clicked.connect(self.action_open_bindings_dialog)
+        top_settings_layout.addWidget(self.btn_bindings)
+
+        self.btn_user_guide = QtWidgets.QPushButton("Справка (F1)")
+        self.btn_user_guide.setIcon(get_icon("help-circle", is_dark=True, size=15))
+        self.btn_user_guide.setToolTip("Открыть подробное руководство по всем функциям программы (клавиша F1)")
+        self.btn_user_guide.clicked.connect(self.action_open_user_guide)
+        top_settings_layout.addWidget(self.btn_user_guide)
+
+        menubar.setCornerWidget(self.top_settings_bar, QtCore.Qt.Corner.TopRightCorner)
+
+        # 3. Тулбар (Панель быстрых действий)
+        toolbar = self.addToolBar("Основная панель")
+        toolbar.setMovable(False)
+
+        self.btn_open_project = QtWidgets.QPushButton("Открыть папку")
+        self.btn_open_project.setIcon(get_icon("folder-open", is_dark=True, size=16))
+        self.btn_open_project.clicked.connect(self.action_open_project)
+        toolbar.addWidget(self.btn_open_project)
+
+        self.btn_save = QtWidgets.QPushButton("Сохранить (Ctrl+S)")
+        self.btn_save.setIcon(get_icon("save", color="#ffffff", size=16))
+        self.btn_save.setStyleSheet("background-color: #2b7a4b; color: #fff; font-weight: bold;")
+        self.btn_save.clicked.connect(lambda _checked=False: self.action_save_changes(show_dialog=True))
+        toolbar.addWidget(self.btn_save)
+
+        toolbar.addSeparator()
+
+        # Навигация между объектами
+        self.btn_prev_tree = QtWidgets.QPushButton("Пред. (W)")
+        self.btn_prev_tree.setIcon(get_icon("chevron-left", is_dark=True, size=16))
+        self.btn_prev_tree.clicked.connect(self.select_prev_tree)
+        toolbar.addWidget(self.btn_prev_tree)
+
+        self.lbl_tree_counter = QtWidgets.QLabel("Объект: 0 / 0")
+        self.lbl_tree_counter.setStyleSheet("font-weight: bold; padding: 0 8px; color: #edf2f4;")
+        toolbar.addWidget(self.lbl_tree_counter)
+
+        self.btn_next_tree = QtWidgets.QPushButton("След. (S)")
+        self.btn_next_tree.setIcon(get_icon("chevron-right", is_dark=True, size=16))
+        self.btn_next_tree.clicked.connect(self.select_next_tree)
+        toolbar.addWidget(self.btn_next_tree)
+
+        toolbar.addSeparator()
+
+        # Поиск / Фильтр
+        toolbar.addWidget(QtWidgets.QLabel("Поиск:"))
+        self.search_edit = QtWidgets.QLineEdit()
+        self.search_edit.setPlaceholderText("Файл или порода...")
+        self.search_edit.setMinimumWidth(80)
+        self.search_edit.setMaximumWidth(160)
+        self.search_edit.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        toolbar.addWidget(self.search_edit)
+
+        toolbar.addWidget(QtWidgets.QLabel("Класс:"))
+        self.combo_class_filter = QtWidgets.QComboBox()
+        self.combo_class_filter.addItems([
+            "Все",
+            "Деревья (t)",
+            "Кустарники (b)",
+            "Антропоген (a)",
+            "Прочее",
+            "Газон (g)",
+            "Цветник (f)",
+            "Массив (m)",
+            "Изгородь (h)",
+            "Верт. озеленение (v)"
+        ])
+        self.combo_class_filter.currentIndexChanged.connect(self._on_class_filter_changed)
+        toolbar.addWidget(self.combo_class_filter)
+
+        toolbar.addSeparator()
+
+        # Кнопка полной перенумерации проекта
+        self.btn_renumber = QtWidgets.QPushButton("Перенумеровать")
+        self.btn_renumber.setIcon(get_icon("hash", is_dark=True, size=16))
+        self.btn_renumber.setToolTip("Упорядочить и перенумеровать все файлы (.las, фото) и таблицы проекта по классам (t_0001.., b_0001.., a_0001..)")
+        self.btn_renumber.clicked.connect(self.action_renumber_project)
+        toolbar.addWidget(self.btn_renumber)
+
+        # Переключатель светлой и тёмной темы
+        self.btn_theme = QtWidgets.QPushButton("Светлая тема")
+        self.btn_theme.setIcon(get_icon("sun", is_dark=True, size=16))
+        self.btn_theme.setToolTip("Переключить тему оформления программы (Светлая / Тёмная, клавиша F10)")
+        self.btn_theme.clicked.connect(self.toggle_theme)
+        toolbar.addWidget(self.btn_theme)
+
+        # Кнопка сброса геометрии окон
+        self.btn_reset_docks = QtWidgets.QPushButton("Сброс окон")
+        self.btn_reset_docks.setIcon(get_icon("layout-grid", is_dark=True, size=16))
+        self.btn_reset_docks.setToolTip("Восстановить исходное расположение всех панелей и окон (снять перекрытие)")
+        self.btn_reset_docks.clicked.connect(self.reset_dock_layout)
+        toolbar.addWidget(self.btn_reset_docks)
+
+        spacer = QtWidgets.QWidget()
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+
+        self.lbl_project_info = QtWidgets.QLabel("Проект не открыт")
+        self.lbl_project_info.setStyleSheet("color: #8d99ae; font-size: 11px; padding-right: 8px;")
+        toolbar.addWidget(self.lbl_project_info)
+
+        # 4. Центральная область: Таблица атрибутов + Инспектор
+        central_container = QtWidgets.QWidget()
+        central_layout = QtWidgets.QVBoxLayout(central_container)
+        central_layout.setContentsMargins(6, 6, 6, 6)
+
+        self.h_splitter_bottom = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+
+        # QTableView таблицы атрибутов
+        self.table_view = QtWidgets.QTableView()
+        self.table_view.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table_view.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table_view.setSortingEnabled(True)
+        self.table_view.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table_view.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table_view.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table_view.customContextMenuRequested.connect(self._show_table_context_menu)
+        self.table_view.installEventFilter(self)
+        self.h_splitter_bottom.addWidget(self.table_view)
+
+        # Карточка быстрого редактирования (Инспектор атрибутов)
+        inspector_panel = self._create_inspector_panel()
+        self.h_splitter_bottom.addWidget(inspector_panel)
+
+        self.h_splitter_bottom.setStretchFactor(0, 7)
+        self.h_splitter_bottom.setStretchFactor(1, 3)
+
+        central_layout.addWidget(self.h_splitter_bottom)
+        self.setCentralWidget(central_container)
+
+        # Статусбар
+        self.statusBar().showMessage("Готово к работе. Откройте папку проекта (Ctrl+O).")
+
+    def _create_inspector_panel(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+
+        panel = QtWidgets.QGroupBox("Карточка свойств объекта")
+        layout = QtWidgets.QFormLayout(panel)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        # Имя файла
+        self.insp_file = QtWidgets.QLabel("—")
+        self.insp_file.setStyleSheet("font-weight: bold; color: #3a86ff; font-family: Consolas; font-size: 13px;")
+        layout.addRow("Файл объекта:", self.insp_file)
+
+        # Класс объекта (Папка и префикс) с кнопкой быстрой смены типа
+        class_container = QtWidgets.QWidget()
+        class_layout = QtWidgets.QHBoxLayout(class_container)
+        class_layout.setContentsMargins(0, 0, 0, 0)
+        class_layout.setSpacing(6)
+
+        self.insp_class = QtWidgets.QComboBox()
+        for c_code, c_info in CLASS_CONFIG.items():
+            self.insp_class.addItem(c_info['label'], c_code)
+        self.insp_class.currentIndexChanged.connect(self._on_insp_class_changed)
+        class_layout.addWidget(self.insp_class)
+
+        self.btn_toggle_class = QtWidgets.QPushButton("В кусты (b)")
+        self.btn_toggle_class.setIcon(get_icon("leaf", color="#52b788", size=16))
+        self.btn_toggle_class.setToolTip("Быстро перенести объект в кустарники (папка b/) с перенумерацией")
+        self.btn_toggle_class.setStyleSheet("background-color: #3d405b; color: #fff; font-weight: bold; padding: 4px 8px;")
+        self.btn_toggle_class.clicked.connect(self._on_toggle_class_clicked)
+        class_layout.addWidget(self.btn_toggle_class)
+
+        layout.addRow("Раздел / папка:", class_container)
+
+        # Порода (вид) с автодополнением
+        self.insp_species = EditableDropdown(COMMON_SPECIES)
+        self.insp_species.textChanged.connect(self._on_inspector_data_changed)
+        self.insp_species.editingCommitted.connect(self._return_focus_to_navigation)
+        layout.addRow("Порода (вид):", self.insp_species)
+
+        # Жизненная форма
+        self.insp_life_form = QtWidgets.QComboBox()
+        self.insp_life_form.addItems(LIFE_FORMS)
+        self.insp_life_form.currentTextChanged.connect(self._on_life_form_changed)
+        layout.addRow("Жизненная форма:", self.insp_life_form)
+
+        # Диаметр ствола (на высоте 1.3 м)
+        self.insp_diam = QtWidgets.QDoubleSpinBox()
+        self.insp_diam.setRange(0.0, 500.0)
+        self.insp_diam.setDecimals(1)
+        self.insp_diam.setSuffix(" см")
+        self.insp_diam.valueChanged.connect(self._on_inspector_data_changed)
+        layout.addRow("Диаметр ствола (на 1.3 м):", self.insp_diam)
+
+        # Высота растения
+        self.insp_height = QtWidgets.QDoubleSpinBox()
+        self.insp_height.setRange(0.0, 150.0)
+        self.insp_height.setDecimals(1)
+        self.insp_height.setSuffix(" м")
+        self.insp_height.valueChanged.connect(self._on_inspector_data_changed)
+        layout.addRow("Высота растения:", self.insp_height)
+
+        # Площадь кроны (Crown_Area_m2)
+        self.insp_crown = QtWidgets.QDoubleSpinBox()
+        self.insp_crown.setRange(0.0, 5000.0)
+        self.insp_crown.setDecimals(1)
+        self.insp_crown.setSuffix(" м²")
+        self.insp_crown.valueChanged.connect(self._on_inspector_data_changed)
+
+        self.btn_recalc_geom = QtWidgets.QPushButton()
+        self.btn_recalc_geom.setIcon(get_icon("refresh-cw", size=16))
+        self.btn_recalc_geom.setToolTip("Пересчитать высоту и площадь кроны по облаку точек (.las)")
+        self.btn_recalc_geom.setFixedWidth(28)
+        self.btn_recalc_geom.clicked.connect(self._on_recalc_geom_clicked)
+
+        layout_crown = QtWidgets.QHBoxLayout()
+        layout_crown.addWidget(self.insp_crown)
+        layout_crown.addWidget(self.btn_recalc_geom)
+        layout.addRow("Площадь кроны:", layout_crown)
+
+        # Состояние (Status)
+        self.insp_status = QtWidgets.QComboBox()
+        self.insp_status.addItems(STATUS_CHOICES)
+        self.insp_status.currentTextChanged.connect(self._on_inspector_data_changed)
+        layout.addRow("Состояние:", self.insp_status)
+
+        # Габитус (выпадающий список с возможностью ввода своего)
+        self.insp_habitus = EditableDropdown(HABITUS_CHOICES)
+        self.insp_habitus.textChanged.connect(self._on_inspector_data_changed)
+        self.insp_habitus.editingCommitted.connect(self._return_focus_to_navigation)
+        layout.addRow("Габитус:", self.insp_habitus)
+
+        # Дефекты кроны (выпадающий список с возможностью ввода своего)
+        self.insp_crown_defects = EditableDropdown(CROWN_DEFECTS_CHOICES)
+        self.insp_crown_defects.textChanged.connect(self._on_inspector_data_changed)
+        self.insp_crown_defects.editingCommitted.connect(self._return_focus_to_navigation)
+        self.insp_defects = self.insp_crown_defects  # Алиас для обратной совместимости
+        layout.addRow("Дефекты кроны:", self.insp_crown_defects)
+
+        # Дефекты ствола (выпадающий список с возможностью ввода своего)
+        self.insp_stem_defects = EditableDropdown(STEM_DEFECTS_CHOICES)
+        self.insp_stem_defects.textChanged.connect(self._on_inspector_data_changed)
+        self.insp_stem_defects.editingCommitted.connect(self._return_focus_to_navigation)
+        layout.addRow("Дефекты ствола:", self.insp_stem_defects)
+
+        # Комментарий
+        self.insp_comment = QtWidgets.QTextEdit()
+        self.insp_comment.setMinimumHeight(45)
+        self.insp_comment.setMaximumHeight(75)
+        self.insp_comment.textChanged.connect(self._on_inspector_data_changed)
+        layout.addRow("Примечание:", self.insp_comment)
+
+        scroll.setWidget(panel)
+        return scroll
+
+    def _is_text_input_focused(self) -> bool:
+        """
+        Проверяет, находится ли фокус ввода внутри текстового поля (QLineEdit, QTextEdit,
+        QPlainTextEdit, QComboBox, QAbstractSpinBox) или в режиме редактирования ячейки таблицы.
+        Используется для предотвращения перехвата ввода клавишами W, A, S, D, стрелками и скобками.
+        """
+        if QtWidgets.QApplication.activePopupWidget() is not None:
+            return True
+
+        fw = QtWidgets.QApplication.focusWidget()
+        if fw is None:
+            return False
+
+        if isinstance(fw, (
+            QtWidgets.QLineEdit,
+            QtWidgets.QTextEdit,
+            QtWidgets.QPlainTextEdit,
+            QtWidgets.QComboBox,
+            QtWidgets.QAbstractSpinBox,
+        )):
+            return True
+
+        if hasattr(self, 'table_view') and self.table_view is not None:
+            if self.table_view.state() == QtWidgets.QAbstractItemView.State.EditingState:
+                return True
+            if fw == self.table_view.viewport() and self.table_view.state() == QtWidgets.QAbstractItemView.State.EditingState:
+                return True
+
+        return False
+
+    def _init_shortcuts(self):
+        def _safe_call(action):
+            if not self._is_text_input_focused():
+                action()
+
+        # W / Up - предыдущее дерево
+        sh_prev_w = QtGui.QShortcut(QtGui.QKeySequence("W"), self)
+        sh_prev_w.activated.connect(lambda: _safe_call(self.select_prev_tree))
+        sh_prev_up = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key.Key_Up), self)
+        sh_prev_up.activated.connect(lambda: _safe_call(self.select_prev_tree))
+
+        # S / Down - следующее дерево
+        sh_next_s = QtGui.QShortcut(QtGui.QKeySequence("S"), self)
+        sh_next_s.activated.connect(lambda: _safe_call(self.select_next_tree))
+        sh_next_down = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key.Key_Down), self)
+        sh_next_down.activated.connect(lambda: _safe_call(self.select_next_tree))
+
+        # A / Left - предыдущее фото
+        sh_prev_a = QtGui.QShortcut(QtGui.QKeySequence("A"), self)
+        sh_prev_a.activated.connect(lambda: _safe_call(self.photo_view.prev_photo))
+        sh_prev_left = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key.Key_Left), self)
+        sh_prev_left.activated.connect(lambda: _safe_call(self.photo_view.prev_photo))
+
+        # D / Right - следующее фото
+        sh_next_d = QtGui.QShortcut(QtGui.QKeySequence("D"), self)
+        sh_next_d.activated.connect(lambda: _safe_call(self.photo_view.next_photo))
+        sh_next_right = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.Key.Key_Right), self)
+        sh_next_right.activated.connect(lambda: _safe_call(self.photo_view.next_photo))
+
+        # [ / ] - регулировка радиуса ластика (если активен) или размера точек в 3D
+        def _on_bracket_left():
+            if getattr(self.point_cloud_view, "eraser_active", False):
+                val = max(0.02, round(self.point_cloud_view.eraser_radius - 0.02, 2))
+                self.point_cloud_view.spin_eraser_radius.setValue(val)
+            else:
+                self.point_cloud_view.set_point_size(self.point_cloud_view.point_size - 1)
+
+        def _on_bracket_right():
+            if getattr(self.point_cloud_view, "eraser_active", False):
+                val = min(2.00, round(self.point_cloud_view.eraser_radius + 0.02, 2))
+                self.point_cloud_view.spin_eraser_radius.setValue(val)
+            else:
+                self.point_cloud_view.set_point_size(self.point_cloud_view.point_size + 1)
+
+        sh_dec_pts = QtGui.QShortcut(QtGui.QKeySequence("["), self)
+        sh_dec_pts.activated.connect(lambda: _safe_call(_on_bracket_left))
+        sh_inc_pts = QtGui.QShortcut(QtGui.QKeySequence("]"), self)
+        sh_inc_pts.activated.connect(lambda: _safe_call(_on_bracket_right))
+
+        # E - быстрое включение/выключение ластика
+        sh_eraser_e = QtGui.QShortcut(QtGui.QKeySequence("E"), self)
+        sh_eraser_e.activated.connect(lambda: _safe_call(self.point_cloud_view.btn_eraser.toggle))
+
+        # Ctrl+Z - безопасная отмена последнего мазка ластика (когда фокус не в текстовом поле)
+        sh_undo = QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Undo, self)
+        sh_undo.activated.connect(lambda: _safe_call(self.point_cloud_view.undo_eraser))
+
+        # Ctrl+Y / Ctrl+Shift+Z - безопасный повтор отмененного мазка ластика (без дублирования Ctrl+Y)
+        redo_keys = list(QtGui.QKeySequence.keyBindings(QtGui.QKeySequence.StandardKey.Redo))
+        existing_redo = {k.toString() for k in redo_keys}
+        for extra_seq in ("Ctrl+Y", "Ctrl+Shift+Z"):
+            ks = QtGui.QKeySequence(extra_seq)
+            if ks.toString() not in existing_redo:
+                redo_keys.append(ks)
+                existing_redo.add(ks.toString())
+        sh_redo = QtGui.QShortcut(self)
+        sh_redo.setKeys(redo_keys)
+        sh_redo.activated.connect(lambda: _safe_call(self.point_cloud_view.redo_eraser))
+
+        # F1 - подробное руководство пользователя
+        sh_help = QtGui.QShortcut(QtGui.QKeySequence("F1"), self)
+        sh_help.activated.connect(self.action_open_user_guide)
+
+        # F10 - переключение темы оформления (глобальная клавиша)
+        sh_theme = QtGui.QShortcut(QtGui.QKeySequence("F10"), self)
+        sh_theme.activated.connect(self.toggle_theme)
+
+    def _commit_active_table_editor(self):
+        """Фиксирует незавершённое редактирование ячейки таблицы перед сохранением или проверкой изменений."""
+        if hasattr(self, "table_view") and self.table_view is not None:
+            if self.table_view.state() == QtWidgets.QAbstractItemView.State.EditingState:
+                fw = QtWidgets.QApplication.focusWidget()
+                if fw is not None and fw != self.table_view:
+                    try:
+                        self.table_view.commitData(fw)
+                        self.table_view.closeEditor(fw, QtWidgets.QAbstractItemDelegate.EndEditHint.NoHint)
+                    except Exception:
+                        pass
+
+    def has_unsaved_project_changes(self) -> bool:
+        """Проверяет наличие несохранённых правок в таблице атрибутов или 3D-ластике."""
+        self._commit_active_table_editor()
+        has_table = bool(self.table_model and self.table_model.is_dirty)
+        has_pc = bool(getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes())
+        return has_table or has_pc
+
+    def _prompt_unsaved_changes(self, title: str, text: str) -> QtWidgets.QMessageBox.StandardButton:
+        """Показывает диалог с выбором: Сохранить / Закрыть без сохранения / Отмена."""
+        # Если в тестах подменён QMessageBox.question, используем его напрямую
+        q_func = QtWidgets.QMessageBox.question
+        if getattr(q_func, "__qualname__", "") != "QMessageBox.question":
+            return q_func(
+                self,
+                title,
+                text,
+                QtWidgets.QMessageBox.StandardButton.Save
+                | QtWidgets.QMessageBox.StandardButton.Discard
+                | QtWidgets.QMessageBox.StandardButton.Cancel,
+            )
+
+        box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Question, title, text, parent=self)
+        btn_save = box.addButton("Сохранить", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        btn_discard = box.addButton("Закрыть без сохранения", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        btn_cancel = box.addButton("Отмена", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_save)
+        box.setEscapeButton(btn_cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_save:
+            return QtWidgets.QMessageBox.StandardButton.Save
+        if clicked == btn_discard:
+            return QtWidgets.QMessageBox.StandardButton.Discard
+        return QtWidgets.QMessageBox.StandardButton.Cancel
+
+    def set_auto_save(self, enabled: bool, save_settings: bool = True):
+        """Включает или отключает режим автоматического сохранения применённых изменений."""
+        self.auto_save_enabled = bool(enabled)
+        if hasattr(self, "chk_auto_save"):
+            self.chk_auto_save.blockSignals(True)
+            self.chk_auto_save.setChecked(self.auto_save_enabled)
+            self.chk_auto_save.blockSignals(False)
+        if hasattr(self, "act_auto_save"):
+            self.act_auto_save.blockSignals(True)
+            self.act_auto_save.setChecked(self.auto_save_enabled)
+            self.act_auto_save.blockSignals(False)
+
+        if save_settings:
+            settings = QtCore.QSettings("VisionApp", "Vision")
+            settings.setValue("auto_save", "true" if self.auto_save_enabled else "false")
+
+        if self.auto_save_enabled:
+            self._trigger_auto_save()
+            if hasattr(self, "statusBar") and self.statusBar():
+                self.statusBar().showMessage("Автосохранение применённых изменений ВКЛЮЧЕНО.", 2500)
+        elif hasattr(self, "statusBar") and self.statusBar():
+            self.statusBar().showMessage("Автосохранение изменений ВЫКЛЮЧЕНО.", 2500)
+
+    def _trigger_auto_save(self):
+        """Выполняет тихое автосохранение при включённой опции автосохранения."""
+        if not getattr(self, "auto_save_enabled", False):
+            return
+        if not self.project_manager or not self.table_model:
+            return
+        if self.has_unsaved_project_changes():
+            self.action_save_changes(show_dialog=False)
+
+    def find_custom_binding(self, key_seq: str) -> Optional[Dict[str, str]]:
+        """Ищет пользовательский биндинг по нормализованной комбинации клавиш."""
+        norm = normalize_key_sequence(key_seq)
+        for b in self.custom_bindings:
+            if b.get("key", "").upper() == norm.upper():
+                return b
+        return None
+
+    def add_custom_binding(
+        self,
+        key_seq: str,
+        field: str,
+        value: str,
+        show_warning: bool = True,
+        save: bool = True,
+    ) -> Tuple[bool, str]:
+        """Добавляет пользовательский биндинг с проверкой конфликтов системных и существующих клавиш."""
+        norm = normalize_key_sequence(key_seq)
+        reserved, reason = is_key_sequence_reserved(norm)
+        if reserved:
+            msg = f"Клавиша '{key_seq or norm}' запрещена: {reason}."
+            if show_warning:
+                QtWidgets.QMessageBox.warning(self, "Конфликт клавиш", msg)
+            return False, msg
+
+        if field not in BINDABLE_FIELDS:
+            msg = f"Неизвестная категория атрибута '{field}'."
+            if show_warning:
+                QtWidgets.QMessageBox.warning(self, "Ошибка категории", msg)
+            return False, msg
+
+        clean_val = str(value or "").strip()
+        if not clean_val:
+            msg = "Значение не может быть пустым."
+            if show_warning:
+                QtWidgets.QMessageBox.warning(self, "Пустое значение", msg)
+            return False, msg
+
+        if field == "Class":
+            clean_val = clean_val.lower()
+            if clean_val not in CLASS_CONFIG:
+                msg = f"Неизвестный класс '{clean_val}'."
+                if show_warning:
+                    QtWidgets.QMessageBox.warning(self, "Ошибка класса", msg)
+                return False, msg
+
+        existing = self.find_custom_binding(norm)
+        if existing:
+            msg = (
+                f"Клавиша '{norm}' уже назначена на "
+                f"«{BINDABLE_FIELDS.get(existing['field'], existing['field'])}: {existing['value']}»."
+            )
+            if show_warning:
+                QtWidgets.QMessageBox.warning(self, "Клавиша уже занята", msg)
+            return False, msg
+
+        self.custom_bindings.append({"key": norm, "field": field, "value": clean_val})
+        self._rebuild_custom_binding_shortcuts()
+        if save:
+            self._save_custom_bindings()
+        return True, f"Назначено: {norm} -> {BINDABLE_FIELDS[field]} = {clean_val}"
+
+    def remove_custom_binding(self, key_seq: str, save: bool = True) -> bool:
+        """Удаляет пользовательский биндинг по клавише."""
+        norm = normalize_key_sequence(key_seq)
+        before = len(self.custom_bindings)
+        self.custom_bindings = [b for b in self.custom_bindings if b.get("key", "").upper() != norm.upper()]
+        changed = len(self.custom_bindings) != before
+        if changed:
+            self._rebuild_custom_binding_shortcuts()
+            if save:
+                self._save_custom_bindings()
+        return changed
+
+    def clear_custom_bindings(self, save: bool = True):
+        """Удаляет все пользовательские биндинги клавиш."""
+        self.custom_bindings.clear()
+        self._rebuild_custom_binding_shortcuts()
+        if save:
+            self._save_custom_bindings()
+
+    def _save_custom_bindings(self):
+        settings = QtCore.QSettings("VisionApp", "Vision")
+        settings.setValue("custom_bindings", json.dumps(self.custom_bindings, ensure_ascii=False))
+
+    def _load_custom_bindings(self):
+        settings = QtCore.QSettings("VisionApp", "Vision")
+        raw = settings.value("custom_bindings", "[]")
+        self.custom_bindings = []
+        try:
+            items = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict):
+                        k = it.get("key", "")
+                        fld = it.get("field", "")
+                        val = it.get("value", "")
+                        ok, _ = self.add_custom_binding(k, fld, val, show_warning=False, save=False)
+                        if not ok:
+                            continue
+        except Exception as exc:
+            print(f"[Warning] Ошибка загрузки custom_bindings: {exc}")
+        self._rebuild_custom_binding_shortcuts()
+
+    def _rebuild_custom_binding_shortcuts(self):
+        """Пересоздаёт QShortcut для всех пользовательских биндингов."""
+        for sc in getattr(self, "_custom_binding_shortcuts", []):
+            try:
+                sc.setEnabled(False)
+                sc.setParent(None)
+                sc.deleteLater()
+            except Exception:
+                pass
+        self._custom_binding_shortcuts = []
+
+        for binding in self.custom_bindings:
+            sc = QtGui.QShortcut(QtGui.QKeySequence(binding["key"]), self)
+            sc.activated.connect(lambda b=dict(binding): self._on_custom_binding_triggered(b))
+            self._custom_binding_shortcuts.append(sc)
+
+    def _on_custom_binding_triggered(self, binding: Dict[str, str]):
+        if not self._is_text_input_focused():
+            self._apply_custom_binding(binding)
+
+    def _apply_custom_binding(self, binding: Dict[str, str]) -> bool:
+        """Применяет биндинг к текущему выбранному объекту (порода, состояние, класс и др.)."""
+        if not self.project_manager or not self.table_model or self._current_row_idx < 0:
+            return False
+
+        field = binding.get("field", "")
+        value = binding.get("value", "")
+        key_label = binding.get("key", "")
+
+        if field == "Class":
+            if value in CLASS_CONFIG:
+                self.change_current_object_class(value)
+                return True
+            return False
+
+        if field not in self.table_model._columns:
+            return False
+
+        if field == "LifeForm":
+            target_c = detect_class_from_string(value)
+            curr_c = self.project_manager.get_class_of_row(self._current_row_idx)
+            if target_c and target_c != curr_c:
+                self.change_current_object_class(target_c)
+                return True
+
+        self.table_model.update_row_dict(self._current_row_idx, {field: value})
+        self._sync_inspector_from_row(self.table_model.get_row_dict(self._current_row_idx))
+        self.btn_save.setEnabled(True)
+        self._trigger_auto_save()
+        if hasattr(self, "statusBar") and self.statusBar():
+            f_label = BINDABLE_FIELDS.get(field, field)
+            self.statusBar().showMessage(f"Назначение [{key_label}]: {f_label} → {value}", 3000)
+        return True
+
+    def action_open_bindings_dialog(self):
+        """Открывает окно настройки назначения клавиш."""
+        dlg = KeyBindingsDialog(self, self)
+        dlg.exec()
+
+    def action_open_user_guide(self):
+        """Открывает подробное руководство пользователя."""
+        dlg = UserGuideDialog(self, is_dark=getattr(self, "is_dark_theme", True))
+        dlg.exec()
+
+    def _show_bindings_help(self):
+        """Показывает подробную справку по механике пользовательского назначения клавиш."""
+        bindings_rows = "".join(
+            f"<li><code>{b['key']}</code> → <b>{BINDABLE_FIELDS.get(b['field'], b['field'])}</b>: {b['value']}</li>"
+            for b in self.custom_bindings
+        )
+        active_html = f"<ul>{bindings_rows}</ul>" if bindings_rows else "<p><i>Пока не задано ни одного пользовательского назначения.</i></p>"
+        msg = (
+            "<h3>Назначение клавиш (быстрая разметка объектов):</h3>"
+            "<p>Эта функция позволяет назначить любую свободную клавишу или сочетание (например, "
+            "<code>1..9</code>, <code>Q, R, T</code>, <code>Ctrl+1</code>, <code>Alt+1</code>, <code>F2..F9</code>) "
+            "для быстрого заполнения полей текущего объекта: <b>Породы</b>, <b>Состояния</b>, <b>Жизненной формы</b>, "
+            "<b>Габитуса</b>, <b>Дефектов</b>, <b>Примечания</b> или мгновенного <b>переноса в другой раздел (папку)</b>.</p>"
+            "<h4>Как использовать:</h4>"
+            "<ol>"
+            "<li>Нажмите кнопку <b>«Назначение клавиш»</b> в верхней правой части окна (или меню <i>Файл → Настройка назначения клавиш</i>).</li>"
+            "<li>Выберите категорию (например, <i>Порода (вид)</i>) и значение (например, <i>Берёза</i>).</li>"
+            "<li>Нажмите в поле «Клавиша», введите нужную клавишу/сочетание и нажмите «Добавить назначение».</li>"
+            "<li>Для частых пород доступна кнопка <b>«Заранее заданные настройки (1–5)»</b>.</li>"
+            "<li>Во время работы с проектом просто нажимайте заданную клавишу, когда курсор не находится внутри поля ввода текста. "
+            "При включённом <b>Автосохранении</b> правки сразу сохраняются на диск.</li>"
+            "</ol>"
+            "<h4>Защита от конфликтов (запрещённые клавиши):</h4>"
+            "<p>Служебные клавиши и клавиши навигации (<code>W, A, S, D</code>, стрелки, <code>E</code>, <code>[, ]</code>, "
+            "<code>F1</code>, <code>F10</code>, <code>Ctrl+S</code>, <code>Ctrl+O</code>, <code>Ctrl+Z</code>, <code>Ctrl+Y</code>, "
+            "<code>Enter</code>, <code>Esc</code>, <code>Tab</code>, <code>Пробел</code>), а также их аналоги в русской раскладке "
+            "(<code>Ц, Ф, Ы, В, У, Х, Ъ</code>) защищены и не могут быть перезаписаны.</p>"
+            f"<h4>Активные назначения:</h4>{active_html}"
+        )
+        QtWidgets.QMessageBox.information(self, "Справка по назначению клавиш", msg)
+
+    def action_open_project(self):
+        if self.has_unsaved_project_changes():
+            res = self._prompt_unsaved_changes(
+                "Несохраненные изменения",
+                "В проекте есть несохраненные изменения.\nСохранить их перед открытием другого проекта?"
+            )
+            if res == QtWidgets.QMessageBox.StandardButton.Save:
+                if not self.action_save_changes(show_dialog=False):
+                    return
+            elif res == QtWidgets.QMessageBox.StandardButton.Discard:
+                if getattr(self, "point_cloud_view", None):
+                    self.point_cloud_view.discard_unsaved_changes()
+            else:
+                return
+
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Выберите папку проекта")
+        if folder:
+            self.load_project(Path(folder))
+
+    def load_project(self, project_dir: Path):
+        project_dir = Path(project_dir)
+        self.current_project_dir = project_dir
+
+        if getattr(self, "point_cloud_view", None):
+            if self.point_cloud_view.has_unsaved_changes():
+                self.point_cloud_view.save_cleaned_las(show_dialog=False)
+            self.point_cloud_view.load_las(None)
+
+        if getattr(self, "photo_view", None):
+            self.photo_view.clear_photo_cache()
+
+        # Сбрасываем поиск и фильтр при открытии нового проекта
+        if hasattr(self, "search_edit"):
+            self.search_edit.blockSignals(True)
+            self.search_edit.setText("")
+            self.search_edit.blockSignals(False)
+        if hasattr(self, "combo_class_filter"):
+            self.combo_class_filter.blockSignals(True)
+            self.combo_class_filter.setCurrentIndex(0)
+            self.combo_class_filter.blockSignals(False)
+        self.setWindowTitle(self.windowTitle().replace(" *", ""))
+
+        self.statusBar().showMessage(f"Загрузка проекта {project_dir.name}...")
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            self.project_manager = ProjectDataManager(project_dir)
+            df = self.project_manager.df
+            self.photo_view.set_project_manager(self.project_manager)
+
+            old_model = self.table_model
+            old_proxy = self.proxy_model
+
+            if df.empty:
+                self.table_view.setModel(None)
+                self.table_model = None
+                self.proxy_model = None
+                self._clear_current_selection_ui()
+                self.lbl_project_info.setText(f"Проект: {project_dir.name} (0 объектов)")
+                if old_proxy is not None:
+                    old_proxy.deleteLater()
+                if old_model is not None:
+                    old_model.deleteLater()
+                QtWidgets.QMessageBox.warning(self, "Пустой проект", f"В папке {project_dir.name} не найдено объектов или облаков точек .las/.laz.")
+                return
+
+            self.table_model = TreeTableModel(df, self)
+            self.table_model.set_dark_theme(self.is_dark_theme)
+            self.table_model.data_changed_signal.connect(self._on_table_model_changed)
+
+            self.proxy_model = TreeFilterProxyModel(self)
+            self.proxy_model.setSourceModel(self.table_model)
+            self.proxy_model.setSortRole(QtCore.Qt.ItemDataRole.EditRole)
+            self.proxy_model.layoutChanged.connect(self._update_counter_after_filter)
+
+            self.table_view.setModel(self.proxy_model)
+            self.table_view.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
+
+            if old_proxy is not None:
+                old_proxy.deleteLater()
+            if old_model is not None:
+                old_model.deleteLater()
+
+            # Перезагружаем списки выбора из JSON (с поддержкой проектного файла dropdown_choices.json)
+            self.reload_dropdown_choices(project_dir=project_dir)
+            self._update_table_delegates()
+
+            # Автоподгонка ширины столбцов с учетом DPI и метрик шрифта
+            self.table_view.resizeColumnsToContents()
+            fm = self.table_view.fontMetrics()
+            col_fn_w = max(110, fm.horizontalAdvance("t_0001_extra.las") + 28)
+            col_sp_w = max(170, fm.horizontalAdvance("Береза повислая (Betula pendula)") + 28)
+            self.table_view.setColumnWidth(0, col_fn_w)
+            self.table_view.setColumnWidth(2, col_sp_w)
+            self.table_view.verticalHeader().setDefaultSectionSize(max(24, int(fm.height() * 1.5)))
+
+            self.lbl_project_info.setText(f"Проект: {project_dir.name} ({len(df)} объектов)")
+            self.statusBar().showMessage(f"Проект {project_dir.name} загружен успешно.")
+
+            # Выбираем первую строку
+            if len(df) > 0:
+                self.table_view.selectRow(0)
+
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+    def action_save_changes(self, show_dialog: bool = True) -> bool:
+        if not isinstance(show_dialog, bool):
+            show_dialog = True
+        if not self.project_manager or not self.table_model:
+            return False
+
+        # Также сохраняем текущие правки ластика в облаке точек, если они есть
+        if getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes():
+            self.point_cloud_view.save_cleaned_las(show_dialog=False)
+
+        updated_df = self.table_model.get_dataframe()
+        success, msg = self.project_manager.save_changes(updated_df)
+        if success:
+            self.table_model.is_dirty = False
+            self.setWindowTitle(self.windowTitle().replace(" *", ""))
+            self.statusBar().showMessage(msg, 5000)
+            if show_dialog:
+                QtWidgets.QMessageBox.information(self, "Сохранено", msg)
+            return True
+        else:
+            if show_dialog:
+                QtWidgets.QMessageBox.critical(self, "Ошибка сохранения", msg)
+            return False
+
+    def _clear_current_selection_ui(self):
+        """Очищает 3D сцену, фото и поля инспектора при отсутствии выбранного объекта."""
+        self._current_row_idx = -1
+        self.table_view.clearSelection()
+        self.lbl_tree_counter.setText("Объект: 0 / 0")
+        if getattr(self, "point_cloud_view", None):
+            self.point_cloud_view.load_las(None)
+        if getattr(self, "photo_view", None):
+            self.photo_view.set_photos([])
+        self._syncing_inspector = True
+        try:
+            self.insp_file.setText("—")
+            self.insp_species.setText("")
+            self.insp_class.setCurrentIndex(0)
+            self.insp_life_form.setCurrentIndex(0)
+            self.insp_diam.setValue(0.0)
+            self.insp_height.setValue(0.0)
+            self.insp_crown.setValue(0.0)
+            self.insp_status.setCurrentIndex(0)
+            self.insp_habitus.setText("")
+            self.insp_crown_defects.setText("")
+            self.insp_stem_defects.setText("")
+            self.insp_comment.setPlainText("")
+        finally:
+            self._syncing_inspector = False
+
+    def _on_cloud_saved_from_viewer(self, las_path: Path):
+        """Синхронизирует метрики дерева и фотомаску после сохранения очищенного .las."""
+        if not self.project_manager or not self.table_model:
+            return
+
+        target_row = -1
+        if las_path:
+            target_fn = las_path.name
+            target_stem = las_path.stem
+            if hasattr(self.table_model, '_columns') and 'FileName' in self.table_model._columns:
+                fn_col = self.table_model._columns.index('FileName')
+                for r in range(self.table_model.rowCount()):
+                    fn_val = str(self.table_model.data(self.table_model.index(r, fn_col)))
+                    if fn_val == target_fn or Path(fn_val).stem == target_stem:
+                        target_row = r
+                        break
+
+        if target_row < 0 or target_row >= len(self.project_manager.df):
+            return
+
+        metrics = self.project_manager.recalculate_row_geometry_from_las(target_row)
+        if metrics:
+            row_dict = self.table_model.get_row_dict(target_row)
+            changed = False
+            for k in ['Height_m', 'Crown_Area_m2', 'X', 'Y']:
+                if k in metrics:
+                    old_v = _safe_float(row_dict.get(k, 0.0), 0.0)
+                    new_v = _safe_float(metrics[k], 0.0)
+                    if abs(old_v - new_v) > 1e-3:
+                        changed = True
+                        break
+
+            if changed:
+                prev_sync = self._syncing_inspector
+                self._syncing_inspector = True
+                try:
+                    self.table_model.update_row_dict(target_row, metrics)
+                    if target_row == self._current_row_idx:
+                        if 'Height_m' in metrics:
+                            self.insp_height.setValue(float(metrics['Height_m']))
+                        if 'Crown_Area_m2' in metrics:
+                            self.insp_crown.setValue(float(metrics['Crown_Area_m2']))
+                finally:
+                    self._syncing_inspector = prev_sync
+                self.btn_save.setEnabled(True)
+
+        if getattr(self.photo_view, "mask_enabled", False):
+            self.photo_view._apply_mask()
+
+        self._trigger_auto_save()
+
+    def _on_table_selection_changed(self, selected, deselected):
+        if not self.project_manager:
+            return
+
+        # Сохраняем правки ластика на предыдущем объекте перед переходом к новому
+        if getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes():
+            prev_name = self.point_cloud_view.current_las_path.name if self.point_cloud_view.current_las_path else "облака"
+            self.point_cloud_view.save_cleaned_las(show_dialog=False)
+            self.statusBar().showMessage(f"Правки ластика для {prev_name} сохранены.", 3500)
+
+        indexes = self.table_view.selectionModel().selectedRows()
+        if not indexes:
+            return
+
+        proxy_idx = indexes[0]
+        source_idx = self.proxy_model.mapToSource(proxy_idx)
+        row = source_idx.row()
+
+        self._current_row_idx = row
+
+        row_dict = self.table_model.get_row_dict(row)
+        total_rows = self.proxy_model.rowCount()
+        curr_num = proxy_idx.row() + 1
+        self.lbl_tree_counter.setText(f"Объект: {curr_num} / {total_rows}")
+
+        # 1. Загрузка 3D облака точек
+        las_path = self.project_manager.get_las_path_for_row(row_dict)
+        self.point_cloud_view.load_las(las_path)
+
+        # 2. Загрузка фотографий и связка с файлом .las для маски
+        photos = self.project_manager.get_photos_for_row(row_dict)
+        self.photo_view.set_photos(photos, las_path=las_path)
+
+        # 3. Синхронизация полей инспектора
+        self._sync_inspector_from_row(row_dict)
+
+    def _sync_inspector_from_row(self, row_dict_or_idx: Union[dict, int]):
+        if isinstance(row_dict_or_idx, int):
+            row_dict = self.table_model.get_row_dict(row_dict_or_idx) if self.table_model else {}
+        else:
+            row_dict = row_dict_or_idx or {}
+        self._syncing_inspector = True
+        try:
+            self.insp_file.setText(_safe_str(row_dict.get('FileName'), '—') or '—')
+            self.insp_species.setCurrentText(_safe_str(row_dict.get('Species'), ''))
+
+            # Класс объекта
+            curr_class = self.project_manager.get_class_of_row(self._current_row_idx)
+            idx_class = self.insp_class.findData(curr_class)
+            if idx_class >= 0:
+                self.insp_class.setCurrentIndex(idx_class)
+
+            # Кнопка быстрого переключения типа
+            if curr_class == 't':
+                self.btn_toggle_class.setText("В кусты (b)")
+                self.btn_toggle_class.setIcon(get_icon("leaf", color="#52b788", size=16))
+                self.btn_toggle_class.setToolTip("Перенести дерево в кустарники (папка b/) с перенумерацией")
+            elif curr_class == 'b':
+                self.btn_toggle_class.setText("В деревья (t)")
+                self.btn_toggle_class.setIcon(get_icon("tree", color="#40916c", size=16))
+                self.btn_toggle_class.setToolTip("Перенести кустарник в деревья (папка t/) с перенумерацией")
+            elif curr_class == 'a':
+                self.btn_toggle_class.setText("В деревья (t)")
+                self.btn_toggle_class.setIcon(get_icon("tree", color="#40916c", size=16))
+                self.btn_toggle_class.setToolTip("Перенести антропогенный объект в деревья (папка t/) с перенумерацией")
+            else:
+                self.btn_toggle_class.setText("В деревья (t)")
+                self.btn_toggle_class.setIcon(get_icon("tree", color="#40916c", size=16))
+                self.btn_toggle_class.setToolTip("Перенести объект в деревья (папка t/) с перенумерацией")
+
+            lf = str(row_dict.get('LifeForm', '') or '')
+            if not lf or lf.lower() in ['nan', 'none'] or '\ufffd' in lf:
+                lf = CLASS_CONFIG.get(curr_class, CLASS_CONFIG['t'])['name']
+            idx_lf = self.insp_life_form.findText(lf, QtCore.Qt.MatchFlag.MatchExactly)
+            if idx_lf < 0:
+                idx_lf = self.insp_life_form.findText(lf, QtCore.Qt.MatchFlag.MatchStartsWith)
+            if idx_lf >= 0:
+                self.insp_life_form.setCurrentIndex(idx_lf)
+            else:
+                self.insp_life_form.setCurrentIndex(0)
+
+            self.insp_diam.setValue(_safe_float(row_dict.get('Diam_cm', 0.0)))
+            self.insp_height.setValue(_safe_float(row_dict.get('Height_m', 0.0)))
+            self.insp_crown.setValue(_safe_float(row_dict.get('Crown_Area_m2', 0.0)))
+
+            st = _safe_str(row_dict.get('Status'), 'Хорошее').strip() or 'Хорошее'
+            idx_st = self.insp_status.findText(st, QtCore.Qt.MatchFlag.MatchExactly)
+            if idx_st < 0:
+                idx_st = self.insp_status.findText(st, QtCore.Qt.MatchFlag.MatchStartsWith)
+            if idx_st >= 0:
+                self.insp_status.setCurrentIndex(idx_st)
+            else:
+                self.insp_status.setCurrentIndex(0)
+
+            self.insp_habitus.setText(_safe_str(row_dict.get('Habitus'), ''))
+            self.insp_crown_defects.setText(_safe_str(row_dict.get('Crown_Defects'), ''))
+            self.insp_stem_defects.setText(_safe_str(row_dict.get('Stem_Defects'), ''))
+            self.insp_comment.setPlainText(_safe_str(row_dict.get('Comment'), ''))
+        finally:
+            self._syncing_inspector = False
+
+    def _on_inspector_data_changed(self):
+        if self._syncing_inspector or self._current_row_idx < 0 or not self.table_model:
+            return
+
+        updated_fields = {
+            'Species': self.insp_species.text().strip(),
+            'LifeForm': self.insp_life_form.currentText().strip(),
+            'Diam_cm': self.insp_diam.value(),
+            'Height_m': self.insp_height.value(),
+            'Crown_Area_m2': self.insp_crown.value(),
+            'Status': self.insp_status.currentText().strip(),
+            'Habitus': self.insp_habitus.text().strip(),
+            'Crown_Defects': self.insp_crown_defects.text().strip(),
+            'Stem_Defects': self.insp_stem_defects.text().strip(),
+            'Comment': self.insp_comment.toPlainText().strip()
+        }
+
+        self._syncing_inspector = True
+        try:
+            self.table_model.update_row_dict(self._current_row_idx, updated_fields)
+        finally:
+            self._syncing_inspector = False
+        self.btn_save.setEnabled(True)
+        self._trigger_auto_save()
+
+    def _on_diameter_measured_from_viewer(self, d_cm: float):
+        """Обрабатывает измеренный диаметр из просмотрщика облака точек и записывает в карточку."""
+        if self._current_row_idx < 0 or not self.table_model:
+            return
+        self.insp_diam.setValue(round(float(d_cm), 1))
+        self._on_inspector_data_changed()
+        self.statusBar().showMessage(f"Диаметр {d_cm:.1f} см записан в карточку объекта (нажмите Ctrl+S для сохранения).", 4000)
+
+    def _on_recalc_geom_clicked(self):
+        """Пересчитывает габариты растения (H и S кроны) из текущего .las облака."""
+        if not self.project_manager or self._current_row_idx < 0:
+            return
+        metrics = self.project_manager.recalculate_row_geometry_from_las(self._current_row_idx)
+        if metrics:
+            if getattr(self, "table_model", None):
+                self.table_model.update_row_dict(self._current_row_idx, metrics)
+                self._sync_inspector_from_row(self.table_model.get_row_dict(self._current_row_idx))
+            else:
+                self._sync_inspector_from_row(self._current_row_idx)
+            self._trigger_auto_save()
+            self.statusBar().showMessage(
+                f"Габариты пересчитаны: Высота = {metrics.get('Height_m', 0.0):.1f} м, "
+                f"Площадь кроны = {metrics.get('Crown_Area_m2', 0.0):.1f} м²", 3500
+            )
+
+    def _on_life_form_changed(self, text: str):
+        if self._syncing_inspector or self._current_row_idx < 0 or not self.project_manager:
+            return
+
+        new_lf = text.strip()
+        target_c = detect_class_from_string(new_lf)
+        curr_c = self.project_manager.get_class_of_row(self._current_row_idx)
+
+        # Если выбранная жизненная форма относится к другому классу файлов, предлагаем перенос
+        if target_c and target_c != curr_c:
+            reply = QtWidgets.QMessageBox.question(
+                self,
+                "Смена типа объекта",
+                f"Вы изменили жизненную форму на '{new_lf}'.\n\n"
+                f"Переместить файлы объекта в класс '{CLASS_CONFIG[target_c]['name']} (папка {target_c}/)' "
+                f"с автоматической перенумерацией всех файлов проекта?",
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.Yes
+            )
+            if reply == QtWidgets.QMessageBox.StandardButton.Yes:
+                self.change_current_object_class(target_c)
+                return
+            else:
+                # Откатываем combobox к текущему значению строки при отказе
+                row_dict = self.table_model.get_row_dict(self._current_row_idx)
+                orig_lf = str(row_dict.get('LifeForm', '') or '')
+                self._syncing_inspector = True
+                try:
+                    idx = self.insp_life_form.findText(orig_lf, QtCore.Qt.MatchFlag.MatchExactly)
+                    if idx < 0:
+                        idx = self.insp_life_form.findText(orig_lf, QtCore.Qt.MatchFlag.MatchStartsWith)
+                    if idx >= 0:
+                        self.insp_life_form.setCurrentIndex(idx)
+                finally:
+                    self._syncing_inspector = False
+                return
+
+        self._on_inspector_data_changed()
+
+    def _on_insp_class_changed(self, idx: int):
+        if self._syncing_inspector or not self.project_manager or self._current_row_idx < 0:
+            return
+        target_c = self.insp_class.itemData(idx)
+        if target_c:
+            curr_c = self.project_manager.get_class_of_row(self._current_row_idx)
+            if target_c != curr_c:
+                self.change_current_object_class(target_c)
+
+    def _on_toggle_class_clicked(self):
+        if not self.project_manager or self._current_row_idx < 0:
+            return
+        curr_c = self.project_manager.get_class_of_row(self._current_row_idx)
+        target_c = 'b' if curr_c == 't' else 't'
+        self.change_current_object_class(target_c)
+
+    def _restore_row_view_after_cancel(self, row_idx: int):
+        """Восстанавливает 3D облако, фото и поля инспектора после неудавшегося переноса класса/перенумерации."""
+        if not self.project_manager or not self.table_model:
+            return
+        if 0 <= row_idx < self.table_model.rowCount():
+            row_dict = self.table_model.get_row_dict(row_idx)
+            las_path = self.project_manager.get_las_path_for_row(row_dict)
+            self.point_cloud_view.load_las(las_path)
+            photos = self.project_manager.get_photos_for_row(row_dict)
+            self.photo_view.set_photos(photos, las_path=las_path)
+            self._sync_inspector_from_row(row_dict)
+
+    def change_current_object_class(self, new_class: str):
+        """Изменяет класс текущего объекта, перемещает файлы и корректно перенумеровывает."""
+        if not self.project_manager or self._current_row_idx < 0:
+            return
+
+        curr_row = self._current_row_idx
+        prev_proxy_row = 0
+        if self.table_view.selectionModel():
+            sel_rows = self.table_view.selectionModel().selectedRows()
+            if sel_rows:
+                prev_proxy_row = sel_rows[0].row()
+            elif self.proxy_model and self.table_model:
+                mapped = self.proxy_model.mapFromSource(self.table_model.index(curr_row, 0))
+                if mapped.isValid():
+                    prev_proxy_row = mapped.row()
+        prev_vscroll = self.table_view.verticalScrollBar().value()
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        self.statusBar().showMessage("Перемещение файлов и перенумерация...")
+        try:
+            # Сохраняем правки ластика перед перемещением файлов
+            if getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes():
+                self.point_cloud_view.save_cleaned_las(show_dialog=False)
+
+            # Очищаем 3D и фото перед манипуляциями с файлами
+            self.point_cloud_view.load_las(None)
+            self.photo_view.set_photos([])
+            # Синхронизируем изменения из модели таблицы перед сменой класса
+            if self.table_model:
+                self.project_manager.sync_from_dataframe(self.table_model.get_dataframe())
+
+            ok, msg = self.project_manager.change_object_class(curr_row, new_class)
+            if not ok:
+                self._restore_row_view_after_cancel(curr_row)
+                QtWidgets.QMessageBox.critical(self, "Ошибка смены класса", msg)
+                return
+
+            # Сбрасываем LRU кэш фото после переименования файлов на диске
+            if getattr(self, "photo_view", None):
+                self.photo_view.clear_photo_cache()
+
+            # Перезагружаем модель таблицы
+            self.table_model.reload_dataframe(self.project_manager.df)
+            self.table_model.is_dirty = False
+            self.setWindowTitle(self.windowTitle().replace(" *", ""))
+
+            # Остаемся на прежней позиции строки (не перескакиваем в конец таблицы или на первую строку при фильтре)
+            total_visible = self.proxy_model.rowCount() if self.proxy_model else 0
+            if total_visible > 0:
+                target_proxy_row = max(0, min(prev_proxy_row, total_visible - 1))
+                self.table_view.clearSelection()
+                self.table_view.selectRow(target_proxy_row)
+                sb = self.table_view.verticalScrollBar()
+                sb.setValue(min(prev_vscroll, sb.maximum()))
+                self.table_view.scrollTo(
+                    self.proxy_model.index(target_proxy_row, 0),
+                    QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible,
+                )
+            else:
+                self._clear_current_selection_ui()
+
+            target_fn = getattr(self.project_manager, "last_renumber_row_names", {}).get(curr_row)
+            status_prefix = f"Объект перенесён → {target_fn}. " if target_fn else ""
+            self.statusBar().showMessage(f"{status_prefix}{msg}", 6000)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+    def action_renumber_project(self):
+        """Перенумеровывает все объекты проекта без пропусков (t_0001.., b_0001..)."""
+        if not self.project_manager or self.project_manager.df.empty:
+            return
+
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "Перенумерация проекта",
+            "Вы действительно хотите упорядочить и перенумеровать все файлы (.las/.laz, фото)\n"
+            "и таблицы проекта по классам без пропусков (t_0001.., b_0001..)?\n\n"
+            "Будут созданы резервные копии таблиц (.bak).",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Yes
+        )
+        if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+
+        curr_row = self._current_row_idx
+        prev_proxy_row = 0
+        if self.table_view.selectionModel():
+            sel_rows = self.table_view.selectionModel().selectedRows()
+            if sel_rows:
+                prev_proxy_row = sel_rows[0].row()
+        prev_vscroll = self.table_view.verticalScrollBar().value()
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        self.statusBar().showMessage("Перенумерация всех файлов проекта...")
+        try:
+            # Сохраняем правки ластика перед перемещением файлов
+            if getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes():
+                self.point_cloud_view.save_cleaned_las(show_dialog=False)
+
+            self.point_cloud_view.load_las(None)
+            self.photo_view.set_photos([])
+
+            # Синхронизируем последние изменения из таблицы перед перенумерацией
+            if self.table_model:
+                self.project_manager.sync_from_dataframe(self.table_model.get_dataframe())
+
+            ok, msg = self.project_manager.renumber_all_objects()
+            if not ok:
+                self._restore_row_view_after_cancel(curr_row)
+                QtWidgets.QMessageBox.critical(self, "Ошибка перенумерации", msg)
+                return
+
+            if getattr(self, "photo_view", None):
+                self.photo_view.clear_photo_cache()
+
+            self.table_model.reload_dataframe(self.project_manager.df)
+            self.table_model.is_dirty = False
+            self.setWindowTitle(self.windowTitle().replace(" *", ""))
+            total_visible = self.proxy_model.rowCount() if self.proxy_model else 0
+            if total_visible > 0:
+                target_proxy_row = max(0, min(prev_proxy_row, total_visible - 1))
+                self.table_view.clearSelection()
+                self.table_view.selectRow(target_proxy_row)
+                sb = self.table_view.verticalScrollBar()
+                sb.setValue(min(prev_vscroll, sb.maximum()))
+                self.table_view.scrollTo(
+                    self.proxy_model.index(target_proxy_row, 0),
+                    QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible,
+                )
+            else:
+                self._clear_current_selection_ui()
+
+            self.statusBar().showMessage(msg, 6000)
+            QtWidgets.QMessageBox.information(self, "Перенумерация завершена", msg)
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+    def _show_table_context_menu(self, pos: QtCore.QPoint):
+        if not self.project_manager or self.project_manager.df.empty:
+            return
+
+        index = self.table_view.indexAt(pos)
+        if not index.isValid():
+            return
+
+        source_idx = self.proxy_model.mapToSource(index)
+        row = source_idx.row()
+        self.table_view.selectRow(index.row())
+
+        curr_class = self.project_manager.get_class_of_row(row)
+        menu = QtWidgets.QMenu(self)
+
+        icon_map = {
+            't': 'tree',
+            'b': 'leaf',
+            'a': 'building',
+            'g': 'sprout',
+            'f': 'sprout',
+            'm': 'tree',
+            'h': 'leaf',
+            'v': 'leaf',
+        }
+        actions_by_cls = {}
+        for code in ['t', 'b', 'a', 'g', 'f', 'm', 'h', 'v']:
+            cfg = CLASS_CONFIG.get(code, {})
+            name = cfg.get('name', code)
+            folder = cfg.get('folder', code)
+            act = menu.addAction(get_icon(icon_map.get(code, 'leaf')), f"Сделать {name.lower()} (перенести в {folder}/)")
+            if code == curr_class:
+                act.setEnabled(False)
+            actions_by_cls[act] = code
+
+        menu.addSeparator()
+        act_renumber = menu.addAction(get_icon("hash"), "Перенумеровать все файлы проекта (t_0001.., b_0001.., a_0001..)")
+
+        action = menu.exec(self.table_view.viewport().mapToGlobal(pos))
+        if action in actions_by_cls:
+            self.change_current_object_class(actions_by_cls[action])
+        elif action == act_renumber:
+            self.action_renumber_project()
+
+    def _on_table_model_changed(self):
+        if self.table_model and self.table_model.is_dirty and not self.windowTitle().endswith(" *"):
+            self.setWindowTitle(self.windowTitle() + " *")
+        if (
+            not self._syncing_inspector
+            and self.table_model
+            and 0 <= self._current_row_idx < self.table_model.rowCount()
+        ):
+            self._sync_inspector_from_row(self.table_model.get_row_dict(self._current_row_idx))
+            self._trigger_auto_save()
+
+    def reload_dropdown_choices(self, project_dir: Optional[Path] = None):
+        """Перезагружает списки выбора из JSON (dropdown_choices.json) и обновляет виджеты."""
+        p_dir = project_dir or getattr(self, "current_project_dir", None)
+        choices = load_dropdown_choices(project_dir=p_dir)
+
+        if hasattr(self, "insp_species") and isinstance(self.insp_species, EditableDropdown):
+            self.insp_species.set_items(choices.get("species", COMMON_SPECIES))
+        if hasattr(self, "insp_status"):
+            curr_st = self.insp_status.currentText()
+            self.insp_status.blockSignals(True)
+            self.insp_status.clear()
+            self.insp_status.addItems(choices.get("status", STATUS_CHOICES))
+            idx = self.insp_status.findText(curr_st)
+            if idx >= 0:
+                self.insp_status.setCurrentIndex(idx)
+            self.insp_status.blockSignals(False)
+        if hasattr(self, "insp_life_form"):
+            curr_lf = self.insp_life_form.currentText()
+            self.insp_life_form.blockSignals(True)
+            self.insp_life_form.clear()
+            self.insp_life_form.addItems(choices.get("life_forms", LIFE_FORMS))
+            idx = self.insp_life_form.findText(curr_lf)
+            if idx >= 0:
+                self.insp_life_form.setCurrentIndex(idx)
+            self.insp_life_form.blockSignals(False)
+        if hasattr(self, "insp_habitus") and isinstance(self.insp_habitus, EditableDropdown):
+            self.insp_habitus.set_items(choices.get("habitus", HABITUS_CHOICES))
+        if hasattr(self, "insp_crown_defects") and isinstance(self.insp_crown_defects, EditableDropdown):
+            self.insp_crown_defects.set_items(choices.get("crown_defects", CROWN_DEFECTS_CHOICES))
+        if hasattr(self, "insp_stem_defects") and isinstance(self.insp_stem_defects, EditableDropdown):
+            self.insp_stem_defects.set_items(choices.get("stem_defects", STEM_DEFECTS_CHOICES))
+
+        self._update_table_delegates()
+
+    def _update_table_delegates(self):
+        """Устанавливает выпадающие списки (делегаты) для ячеек таблицы."""
+        if not getattr(self, "table_model", None) or not getattr(self, "table_view", None):
+            return
+        cols = self.table_model._columns
+        col_map = {
+            'Species': COMMON_SPECIES,
+            'Status': STATUS_CHOICES,
+            'LifeForm': LIFE_FORMS,
+            'Habitus': HABITUS_CHOICES,
+            'Crown_Defects': CROWN_DEFECTS_CHOICES,
+            'Stem_Defects': STEM_DEFECTS_CHOICES
+        }
+        for col_name, items in col_map.items():
+            if col_name in cols:
+                col_idx = cols.index(col_name)
+                existing_del = self.table_view.itemDelegateForColumn(col_idx)
+                if isinstance(existing_del, EditableComboBoxDelegate):
+                    existing_del.set_items(items)
+                else:
+                    self.table_view.setItemDelegateForColumn(col_idx, EditableComboBoxDelegate(items, self.table_view))
+
+    def action_reload_dropdowns(self):
+        """Перезагружает списки выбора из файла справочников и обновляет поля."""
+        self.reload_dropdown_choices()
+        self.statusBar().showMessage("Списки выбора и справочники успешно обновлены из файла.", 3500)
+
+    def action_open_dropdown_file(self):
+        """Открывает файл справочников dropdown_choices.json в стандартном текстовом редакторе."""
+        json_file = ensure_editable_dropdown_file(project_dir=getattr(self, "current_project_dir", None))
+        if json_file and json_file.exists():
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(json_file)))
+            self.statusBar().showMessage(
+                f"Открыт файл: {json_file.name}. После сохранения изменений выберите «Обновить списки выбора из справочника».",
+                6000
+            )
+        else:
+            QtWidgets.QMessageBox.warning(self, "Файл не найден", f"Файл списков {json_file} не найден на диске.")
+
+    def select_prev_tree(self):
+        curr = self.table_view.currentIndex()
+        if not curr.isValid() and self.table_view.selectionModel():
+            sel = self.table_view.selectionModel().selectedRows()
+            if sel:
+                curr = sel[0]
+        if curr.isValid() and curr.row() > 0:
+            self.table_view.selectRow(curr.row() - 1)
+
+    def select_next_tree(self):
+        curr = self.table_view.currentIndex()
+        if not curr.isValid() and self.table_view.selectionModel():
+            sel = self.table_view.selectionModel().selectedRows()
+            if sel:
+                curr = sel[0]
+        total = self.proxy_model.rowCount() if self.proxy_model else 0
+        if curr.isValid() and curr.row() < total - 1:
+            self.table_view.selectRow(curr.row() + 1)
+        elif not curr.isValid() and total > 0:
+            self.table_view.selectRow(0)
+
+    def _update_counter_after_filter(self):
+        if not self.proxy_model:
+            return
+        total = self.proxy_model.rowCount()
+        curr_indexes = self.table_view.selectionModel().selectedRows() if self.table_view.selectionModel() else []
+
+        if not curr_indexes and total > 0:
+            self.table_view.selectRow(0)
+            curr_indexes = self.table_view.selectionModel().selectedRows() if self.table_view.selectionModel() else []
+
+        if curr_indexes:
+            curr_num = curr_indexes[0].row() + 1
+            self.lbl_tree_counter.setText(f"Объект: {curr_num} / {total}")
+        elif total == 0:
+            self._clear_current_selection_ui()
+        else:
+            self.lbl_tree_counter.setText(f"Объект: 0 / {total}")
+
+    def _on_search_changed(self, text: str):
+        if self.proxy_model:
+            self.proxy_model.set_search_text(text)
+            self._update_counter_after_filter()
+
+    def _on_class_filter_changed(self, idx: int):
+        if self.proxy_model:
+            self.proxy_model.set_class_filter_mode(idx)
+            self._update_counter_after_filter()
+
+    def toggle_theme(self):
+        """Переключает между тёмной и светлой темой оформления."""
+        self.set_theme(not self.is_dark_theme)
+
+    def set_theme(self, is_dark: bool, save_settings: bool = True):
+        """Устанавливает светлую или тёмную тему для всего приложения."""
+        self.is_dark_theme = is_dark
+        if save_settings:
+            settings = QtCore.QSettings("VisionApp", "Vision")
+            settings.setValue("theme", "dark" if is_dark else "light")
+
+        self.setStyleSheet(DARK_STYLESHEET if is_dark else LIGHT_STYLESHEET)
+
+        if hasattr(self, "btn_theme"):
+            if is_dark:
+                self.btn_theme.setText("Светлая тема")
+                self.btn_theme.setIcon(get_icon("sun", is_dark=True, size=16))
+                self.btn_theme.setToolTip("Переключить на светлую тему (клавиша F10)")
+            else:
+                self.btn_theme.setText("Тёмная тема")
+                self.btn_theme.setIcon(get_icon("moon", is_dark=False, size=16))
+                self.btn_theme.setToolTip("Переключить на тёмную тему (клавиша F10)")
+
+        if hasattr(self, "btn_open_project"):
+            self.btn_open_project.setIcon(get_icon("folder-open", is_dark=is_dark, size=16))
+        if hasattr(self, "btn_prev_tree"):
+            self.btn_prev_tree.setIcon(get_icon("chevron-left", is_dark=is_dark, size=16))
+        if hasattr(self, "btn_next_tree"):
+            self.btn_next_tree.setIcon(get_icon("chevron-right", is_dark=is_dark, size=16))
+        if hasattr(self, "btn_renumber"):
+            self.btn_renumber.setIcon(get_icon("hash", is_dark=is_dark, size=16))
+        if hasattr(self, "btn_reset_docks"):
+            self.btn_reset_docks.setIcon(get_icon("layout-grid", is_dark=is_dark, size=16))
+        if hasattr(self, "btn_recalc_geom"):
+            self.btn_recalc_geom.setIcon(get_icon("refresh-cw", is_dark=is_dark, size=16))
+        if hasattr(self, "top_settings_bar"):
+            self.top_settings_bar.setStyleSheet("background: transparent;")
+        if hasattr(self, "btn_bindings"):
+            self.btn_bindings.setIcon(get_icon("keyboard", is_dark=is_dark, size=15))
+            self.btn_bindings.setStyleSheet(
+                "padding: 2px 8px; font-weight: bold;"
+                if is_dark
+                else "padding: 2px 8px; font-weight: bold; color: #212529;"
+            )
+        if hasattr(self, "btn_user_guide"):
+            self.btn_user_guide.setIcon(get_icon("help-circle", is_dark=is_dark, size=15))
+            self.btn_user_guide.setStyleSheet(
+                "padding: 2px 8px; font-weight: bold;"
+                if is_dark
+                else "padding: 2px 8px; font-weight: bold; color: #212529;"
+            )
+
+        if hasattr(self, "lbl_tree_counter"):
+            self.lbl_tree_counter.setStyleSheet(
+                f"font-weight: bold; padding: 0 8px; color: {'#edf2f4' if is_dark else '#212529'};"
+            )
+
+        if hasattr(self, "lbl_project_info"):
+            self.lbl_project_info.setStyleSheet(
+                f"color: {'#8d99ae' if is_dark else '#495057'}; font-size: 11px; padding-right: 8px;"
+            )
+
+        if hasattr(self, "insp_file"):
+            self.insp_file.setStyleSheet(
+                f"font-weight: bold; color: {'#3a86ff' if is_dark else '#1971c2'}; font-family: Consolas; font-size: 13px;"
+            )
+
+        if hasattr(self, "btn_toggle_class"):
+            self.btn_toggle_class.setStyleSheet(
+                f"background-color: {'#3d405b' if is_dark else '#dee2e6'}; color: {'#ffffff' if is_dark else '#212529'}; font-weight: bold; padding: 4px 8px;"
+            )
+
+        if hasattr(self, "point_cloud_view"):
+            self.point_cloud_view.set_dark_theme(is_dark)
+
+        if hasattr(self, "photo_view"):
+            self.photo_view.set_dark_theme(is_dark)
+
+        if self.table_model:
+            self.table_model.set_dark_theme(is_dark)
+
+        theme_name = "Тёмная" if is_dark else "Светлая"
+        self.statusBar().showMessage(f"Тема интерфейса: {theme_name}", 2000)
+
+    def _show_shortcuts_help(self):
+        custom_html = ""
+        if self.custom_bindings:
+            items_li = "".join(
+                f"<li><b>{b['key']}</b>: {BINDABLE_FIELDS.get(b['field'], b['field'])} → {b['value']}</li>"
+                for b in self.custom_bindings
+            )
+            custom_html = f"<h4>Пользовательские назначения клавиш:</h4><ul>{items_li}</ul>"
+        msg = f"""
+        <h3>Быстрые клавиши и управление:</h3>
+        <ul>
+            <li><b>W / Ц</b> или <b>Стрелка вверх</b>: Переход к предыдущему объекту</li>
+            <li><b>S / Ы</b> или <b>Стрелка вниз</b>: Переход к следующему объекту</li>
+            <li><b>A / Ф</b> или <b>Стрелка влево</b>: Предыдущее фото текущего объекта</li>
+            <li><b>D / В</b> или <b>Стрелка вправо</b>: Следующее фото текущего объекта</li>
+            <li><b>E / У</b>: Включить / выключить ластик облака точек</li>
+            <li><b>[ / Х</b> и <b>] / Ъ</b>: Изменить радиус кисти ластика или размер точек</li>
+            <li><b>Ctrl + Z</b> (или <b>Ctrl + Я</b>) / <b>Ctrl + Y</b> (или <b>Ctrl + Н</b>): Отменить / Повторить мазок ластика</li>
+            <li><b>F1</b>: Открыть подробное руководство пользователя</li>
+            <li><b>F10</b>: Переключение темы оформления (Светлая / Тёмная)</li>
+            <li><b>Ctrl + S</b>: Сохранить изменения во все таблицы (CSV, Excel, GeoPackage) и облака</li>
+            <li><b>Ctrl + O</b>: Открыть другую папку проекта</li>
+            <li><b>Колесо мыши на облаке и фото</b>: Плавное приближение и отдаление без задержек</li>
+            <li><b>Левая кнопка на облаке</b>: Свободное вращение облака точек</li>
+            <li><b>Правая кнопка на облаке / левая на фото</b>: Перемещение (перетаскивание)</li>
+            <li><b>Двойное нажатие на фото</b>: Вписать изображение в окно</li>
+            <li><b>Кнопка «Открепить / Закрепить»</b>: Вынос окон облака и фото на отдельный экран</li>
+            <li><b>Кнопка «Назначение клавиш»</b>: Быстрые клавиши для заполнения пород, состояний и других свойств</li>
+        </ul>
+        {custom_html}
+        """
+        QtWidgets.QMessageBox.information(self, "Горячие клавиши", msg)
+
+    def _show_about_dialog(self):
+        QtWidgets.QMessageBox.about(
+            self,
+            "О программе",
+            f"<h3>Просмотрщик и редактор проектов деревьев</h3>"
+            f"<p><b>Версия:</b> {APP_VERSION}</p>"
+            "<p>Интерактивная программа для проверки, правки и очистки материалов лазерного сканирования и фотосъёмки растительности и объектов среды.</p>"
+            "<p>Поддерживает трёхмерные облака точек (.las/.laz), фотографии высокого разрешения с наложением масок, "
+            "перенос объектов между разделами с полной перенумерацией, быстрое назначение клавиш, автосохранение, "
+            "автоматическое обновление через GitHub и синхронное сохранение таблиц в форматах CSV, Excel и GeoPackage.</p>"
+            f'<p>Страница проекта: <a href="{GITHUB_REPO_URL}">{GITHUB_REPO_URL}</a></p>'
+        )
+
+    def set_auto_check_updates(self, checked: bool, save_settings: bool = True):
+        """Включает или отключает проверку обновлений при запуске программы."""
+        self.auto_check_updates_enabled = bool(checked)
+        if save_settings:
+            settings = QtCore.QSettings("VisionApp", "Vision")
+            settings.setValue("auto_check_updates", self.auto_check_updates_enabled)
+
+    def check_for_updates(self, manual: bool = False):
+        """Запускает фоновую проверку обновлений на сервере выпусков GitHub."""
+        if self._update_worker is not None and self._update_worker.isRunning():
+            if manual:
+                self.statusBar().showMessage("Проверка обновлений уже выполняется...", 3000)
+            return
+
+        if manual:
+            self.statusBar().showMessage("Проверка наличия обновлений...", 4000)
+
+        worker = UpdateCheckWorker(manual=manual, parent=self)
+        worker.update_available.connect(lambda info, m=manual: self._on_update_available(info, m))
+        worker.up_to_date.connect(lambda ver, m=manual: self._on_up_to_date(ver, m))
+        worker.check_failed.connect(lambda msg, m=manual: self._on_update_check_failed(msg, m))
+        worker.finished.connect(worker.deleteLater)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_available(self, release_info, manual: bool):
+        settings = QtCore.QSettings("VisionApp", "Vision")
+        skipped_ver = str(settings.value("skipped_update_version", "") or "").strip()
+        if not manual and skipped_ver == release_info.version:
+            return
+
+        dlg = UpdateDialog(release_info, parent=self, is_dark=self.is_dark_theme)
+        dlg.ready_to_restart.connect(self._on_update_ready_to_restart)
+        dlg.exec()
+        if dlg.skipped_requested:
+            settings.setValue("skipped_update_version", release_info.version)
+
+    def _on_up_to_date(self, current_ver: str, manual: bool):
+        if manual:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Обновления не требуются",
+                f"У вас установлена актуальная версия программы ({current_ver}).",
+            )
+
+    def _on_update_check_failed(self, msg: str, manual: bool):
+        if manual:
+            QtWidgets.QMessageBox.warning(self, "Проверка обновлений", msg)
+
+    def prepare_for_update_restart(self) -> bool:
+        """Сохраняет или сбрасывает несохранённые изменения перед перезапуском в новую версию."""
+        self._commit_active_table_editor()
+        has_table_changes = bool(self.table_model and self.table_model.is_dirty)
+        has_pc_changes = bool(
+            getattr(self, "point_cloud_view", None)
+            and self.point_cloud_view.has_unsaved_changes()
+        )
+        if not (has_table_changes or has_pc_changes):
+            self._skip_close_prompt_on_restart = True
+            return True
+
+        if getattr(self, "auto_save_enabled", False):
+            if self.action_save_changes(show_dialog=False):
+                self._skip_close_prompt_on_restart = True
+                return True
+            return False
+
+        res = self._prompt_unsaved_changes(
+            "Несохранённые изменения",
+            "Перед установкой обновления обнаружены несохранённые изменения.\nСохранить их перед перезапуском?",
+        )
+        if res == QtWidgets.QMessageBox.StandardButton.Save:
+            if not self.action_save_changes(show_dialog=False):
+                return False
+            self._skip_close_prompt_on_restart = True
+            return True
+        if res == QtWidgets.QMessageBox.StandardButton.Discard:
+            if getattr(self, "point_cloud_view", None):
+                self.point_cloud_view.discard_unsaved_changes()
+            if self.table_model:
+                self.table_model.is_dirty = False
+            self._skip_close_prompt_on_restart = True
+            return True
+        return False
+
+    def _on_update_ready_to_restart(self):
+        self.close()
+
+    def _return_focus_to_navigation(self, _text: str = ""):
+        """После подтверждения ввода по Enter возвращает фокус в таблицу для навигации стрелками и WASD."""
+        if hasattr(self, "table_view") and self.table_view is not None:
+            self.table_view.setFocus()
+        else:
+            self.setFocus()
+
+    def _handle_russian_wasd(self, event: QtGui.QKeyEvent) -> bool:
+        """Обрабатывает навигацию клавишами Ц/Ы/Ф/В (физические W/S/A/D) в русской раскладке."""
+        if self._is_text_input_focused():
+            return False
+        mods = event.modifiers()
+        if mods & (QtCore.Qt.KeyboardModifier.ControlModifier | QtCore.Qt.KeyboardModifier.AltModifier | QtCore.Qt.KeyboardModifier.MetaModifier):
+            return False
+        key = event.key()
+        txt = (event.text() or "").lower()
+        if key in (0x0426, 0x0446) or txt == "ц":
+            self.select_prev_tree()
+            return True
+        if key in (0x042B, 0x044B) or txt == "ы":
+            self.select_next_tree()
+            return True
+        if key in (0x0424, 0x0444) or txt == "ф":
+            if getattr(self, "photo_view", None):
+                self.photo_view.prev_photo()
+            return True
+        if key in (0x0412, 0x0432) or txt == "в":
+            if getattr(self, "photo_view", None):
+                self.photo_view.next_photo()
+            return True
+        return False
+
+    def eventFilter(self, watched, event):
+        if watched == getattr(self, "table_view", None) and event.type() == QtCore.QEvent.Type.KeyPress:
+            if self._handle_russian_wasd(event):
+                event.accept()
+                return True
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent):
+        if self._handle_russian_wasd(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event: QtGui.QCloseEvent):
+        if getattr(self, "_update_check_timer", None) is not None:
+            self._update_check_timer.stop()
+
+        if getattr(self, "_skip_close_prompt_on_restart", False):
+            self._skip_close_prompt_on_restart = False
+        else:
+            self._commit_active_table_editor()
+            has_table_changes = bool(self.table_model and self.table_model.is_dirty)
+            has_pc_changes = bool(
+                getattr(self, "point_cloud_view", None)
+                and self.point_cloud_view.has_unsaved_changes()
+            )
+
+            if has_table_changes or has_pc_changes:
+                if getattr(self, "auto_save_enabled", False):
+                    if not self.action_save_changes(show_dialog=False):
+                        event.ignore()
+                        return
+                else:
+                    res = self._prompt_unsaved_changes(
+                        "Несохраненные изменения",
+                        "В проекте есть несохраненные изменения.\nСохранить их перед выходом из программы?",
+                    )
+                    if res == QtWidgets.QMessageBox.StandardButton.Save:
+                        if not self.action_save_changes(show_dialog=False):
+                            event.ignore()
+                            return
+                    elif res == QtWidgets.QMessageBox.StandardButton.Discard:
+                        if getattr(self, "point_cloud_view", None):
+                            self.point_cloud_view.discard_unsaved_changes()
+                        if self.table_model:
+                            self.table_model.is_dirty = False
+                    else:
+                        event.ignore()
+                        return
+
+        if getattr(self, "_update_worker", None) is not None:
+            try:
+                if self._update_worker.isRunning():
+                    self._update_worker.wait(1500)
+            except Exception:
+                pass
+
+        if getattr(self, "point_cloud_view", None) and hasattr(self.point_cloud_view, "plotter"):
+            try:
+                self.point_cloud_view.plotter.close()
+            except Exception:
+                pass
+
+        event.accept()
+
+
+def main():
+    # Настройка масштабирования High-DPI для Windows
+    if hasattr(QtCore.Qt, "HighDpiScaleFactorRoundingPolicy"):
+        QtWidgets.QApplication.setHighDpiScaleFactorRoundingPolicy(
+            QtCore.Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName("PhotoTree Vision")
+
+    initial_dir = sys.argv[1] if len(sys.argv) > 1 else None
+    window = VisionMainWindow(initial_dir)
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

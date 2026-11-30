@@ -1,0 +1,26 @@
+# Виртуальное окружение и кэш Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Артефакты сборки
+build/
+dist/
+*.log
+
+# Локальные данные проектов, резервные копии и архивы
+Project/
+*.rar
+*.zip
+*.bak
+*.las.bak
+
+# Настройки редакторов и временные файлы
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

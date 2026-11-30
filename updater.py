@@ -1,0 +1,694 @@
+"""
+Модуль проверки, загрузки и установки обновлений программы Vision через GitHub Releases API.
+Поддерживает установщик (Vision_Setup_*.exe), переносимый архив (Vision_*_win64.zip),
+проверку контрольной суммы SHA-256 и запуск без консольных окон.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import requests
+from packaging.version import InvalidVersion, Version
+from PyQt6 import QtCore, QtGui, QtWidgets
+
+from version import (
+    APP_NAME,
+    APP_VERSION,
+    GITHUB_API_LATEST_RELEASE,
+    GITHUB_RELEASES_URL,
+    get_app_base_dir,
+    is_frozen_app,
+    is_installed_app,
+)
+
+_INSTALLER_RE = re.compile(r"^vision_setup_.*\.exe$", re.IGNORECASE)
+_PORTABLE_ZIP_RE = re.compile(r"^vision_.*_win64\.zip$", re.IGNORECASE)
+_SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$")
+
+
+@dataclass
+class ReleaseInfo:
+    """Сведения о доступном обновлении на сервере выпусков."""
+
+    version: str
+    tag_name: str
+    title: str
+    notes: str
+    html_url: str
+    asset_name: str
+    asset_url: str
+    asset_size: int
+    is_installer: bool
+    checksums_url: Optional[str] = None
+
+
+def normalize_version(ver: str) -> str:
+    """Удаляет ведущую букву v/V и лишние пробелы из строки версии."""
+    s = str(ver or "").strip()
+    if s.lower().startswith("v"):
+        s = s[1:].strip()
+    return s
+
+
+def is_newer_version(latest_ver: str, current_ver: str) -> bool:
+    """Возвращает True, если latest_ver строго новее current_ver."""
+    try:
+        v_latest = Version(normalize_version(latest_ver))
+        v_current = Version(normalize_version(current_ver))
+        return v_latest > v_current
+    except InvalidVersion:
+        return False
+
+
+def parse_sha256sums(text: str) -> Dict[str, str]:
+    """Разбирает содержимое файла SHA256SUMS.txt в словарь {имя_файла: sha256_в_нижнем_регистре}."""
+    result: Dict[str, str] = {}
+    for line in str(text or "").splitlines():
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        name = Path(m.group(2).strip()).name
+        if name:
+            result[name] = digest
+            result[name.lower()] = digest
+    return result
+
+
+def select_release_asset(assets: List[dict], prefer_installer: bool) -> Optional[dict]:
+    """Выбирает подходящий файл обновления (установщик .exe или переносимый архив .zip)."""
+    installer_asset = None
+    zip_asset = None
+
+    for asset in assets or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip()
+        if not name or not asset.get("browser_download_url"):
+            continue
+        if _INSTALLER_RE.match(name) and installer_asset is None:
+            installer_asset = asset
+        elif _PORTABLE_ZIP_RE.match(name) and zip_asset is None:
+            zip_asset = asset
+
+    if prefer_installer:
+        return installer_asset or zip_asset
+    return zip_asset or installer_asset
+
+
+def find_checksums_asset(assets: List[dict]) -> Optional[dict]:
+    """Находит файл контрольных сумм SHA256SUMS.txt в списке вложений выпуска."""
+    for asset in assets or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip()
+        if name.upper() == "SHA256SUMS.TXT" and asset.get("browser_download_url"):
+            return asset
+    return None
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Вычисляет шестнадцатеричную контрольную сумму SHA-256 указанного файла."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def parse_github_release(payload: dict, prefer_installer: bool) -> Optional[ReleaseInfo]:
+    """Преобразует JSON-ответ GitHub Releases API в структуру ReleaseInfo."""
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("draft") or payload.get("prerelease"):
+        return None
+
+    tag_name = str(payload.get("tag_name") or "").strip()
+    version_str = normalize_version(tag_name)
+    if not version_str:
+        return None
+    try:
+        Version(version_str)
+    except InvalidVersion:
+        return None
+
+    assets = payload.get("assets") or []
+    chosen = select_release_asset(assets, prefer_installer=prefer_installer)
+    if chosen is None:
+        return None
+
+    asset_name = str(chosen.get("name") or "").strip()
+    asset_url = str(chosen.get("browser_download_url") or "").strip()
+    if not asset_name or not asset_url:
+        return None
+
+    checksums = find_checksums_asset(assets)
+    checksums_url = str(checksums.get("browser_download_url") or "").strip() if checksums else None
+
+    return ReleaseInfo(
+        version=version_str,
+        tag_name=tag_name,
+        title=str(payload.get("name") or f"{APP_NAME} {version_str}").strip(),
+        notes=str(payload.get("body") or "").strip(),
+        html_url=str(payload.get("html_url") or GITHUB_RELEASES_URL).strip(),
+        asset_name=asset_name,
+        asset_url=asset_url,
+        asset_size=int(chosen.get("size") or 0),
+        is_installer=bool(_INSTALLER_RE.match(asset_name)),
+        checksums_url=checksums_url,
+    )
+
+
+def _format_size_mb(size_bytes: int) -> str:
+    if size_bytes <= 0:
+        return "неизвестно"
+    mb = size_bytes / (1024.0 * 1024.0)
+    return f"{mb:.1f} МБ"
+
+
+def _win_creation_flags() -> int:
+    flags = 0
+    for attr in ("CREATE_NO_WINDOW", "DETACHED_PROCESS"):
+        flags |= int(getattr(subprocess, attr, 0))
+    return flags
+
+
+def launch_installer_update(installer_path: Path) -> bool:
+    """Запускает установщик новой версии в тихом режиме с последующим перезапуском программы."""
+    installer = Path(installer_path)
+    if not installer.exists():
+        return False
+    cmd = [
+        str(installer),
+        "/VERYSILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/LAUNCHAFTER",
+    ]
+    subprocess.Popen(
+        cmd,
+        cwd=str(installer.parent),
+        creationflags=_win_creation_flags(),
+        close_fds=True,
+    )
+    return True
+
+
+def launch_portable_zip_update(
+    zip_path: Path,
+    app_dir: Path,
+    exe_path: Path,
+    current_pid: int,
+) -> bool:
+    """
+    Распаковывает переносимое обновление во временную папку и запускает фоновый сценарий,
+    который дождётся закрытия программы, обновит файлы и перезапустит Vision.exe.
+    """
+    zpath = Path(zip_path)
+    target_dir = Path(app_dir)
+    target_exe = Path(exe_path)
+    if not zpath.exists() or not target_dir.exists():
+        return False
+
+    work_dir = Path(tempfile.gettempdir()) / "VisionUpdate"
+    stage_dir = work_dir / f"stage_{os.getpid()}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zpath, "r") as zf:
+        zf.extractall(stage_dir)
+
+    source_root = stage_dir
+    if not (source_root / target_exe.name).exists():
+        subdirs = [p for p in stage_dir.iterdir() if p.is_dir()]
+        if len(subdirs) == 1 and (subdirs[0] / target_exe.name).exists():
+            source_root = subdirs[0]
+
+    if not (source_root / target_exe.name).exists():
+        return False
+
+    ps_script = work_dir / "apply_update.ps1"
+    ps_src = str(source_root).replace("'", "''")
+    ps_dst = str(target_dir).replace("'", "''")
+    ps_exe = str(target_exe).replace("'", "''")
+    ps_stage = str(stage_dir).replace("'", "''")
+    ps_zip = str(zpath).replace("'", "''")
+
+    script_body = f"""$ErrorActionPreference = 'SilentlyContinue'
+$pidToWait = {int(current_pid)}
+for ($i = 0; $i -lt 120; $i++) {{
+    $proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
+    if (-not $proc) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Start-Sleep -Milliseconds 300
+
+$src = '{ps_src}'
+$dst = '{ps_dst}'
+$exe = '{ps_exe}'
+
+$internalDst = Join-Path $dst '_internal'
+$internalSrc = Join-Path $src '_internal'
+if ((Test-Path $internalSrc) -and (Test-Path $internalDst)) {{
+    Remove-Item -Path $internalDst -Recurse -Force
+}}
+
+Get-ChildItem -Path $src -Force | ForEach-Object {{
+    if ($_.Name -eq 'dropdown_choices.json') {{
+        $existingJson = Join-Path $dst 'dropdown_choices.json'
+        if (Test-Path $existingJson) {{ return }}
+    }}
+    Copy-Item -Path $_.FullName -Destination $dst -Recurse -Force
+}}
+
+if (Test-Path $exe) {{
+    Start-Process -FilePath $exe -WorkingDirectory $dst
+}}
+
+Remove-Item -Path '{ps_stage}' -Recurse -Force
+Remove-Item -Path '{ps_zip}' -Force
+"""
+    ps_script.write_text(script_body, encoding="utf-8-sig")
+
+    subprocess.Popen(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(ps_script),
+        ],
+        cwd=str(work_dir),
+        creationflags=_win_creation_flags(),
+        close_fds=True,
+    )
+    return True
+
+
+class UpdateCheckWorker(QtCore.QThread):
+    """Фоновый поток проверки наличия новой версии программы на GitHub."""
+
+    update_available = QtCore.pyqtSignal(object)
+    up_to_date = QtCore.pyqtSignal(str)
+    check_failed = QtCore.pyqtSignal(str)
+
+    def __init__(self, manual: bool = False, parent=None):
+        super().__init__(parent)
+        self.manual = bool(manual)
+
+    def run(self):
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+        }
+        try:
+            resp = requests.get(GITHUB_API_LATEST_RELEASE, headers=headers, timeout=8)
+            if resp.status_code == 404:
+                if self.manual:
+                    self.up_to_date.emit(APP_VERSION)
+                else:
+                    self.up_to_date.emit(APP_VERSION)
+                return
+            if resp.status_code != 200:
+                self.check_failed.emit(
+                    f"Сервер обновлений вернул код ответа {resp.status_code}."
+                )
+                return
+
+            payload = resp.json()
+            prefer_installer = is_installed_app() or not is_frozen_app()
+            info = parse_github_release(payload, prefer_installer=prefer_installer)
+            if info is None:
+                self.up_to_date.emit(APP_VERSION)
+                return
+
+            if is_newer_version(info.version, APP_VERSION):
+                self.update_available.emit(info)
+            else:
+                self.up_to_date.emit(APP_VERSION)
+        except requests.RequestException:
+            self.check_failed.emit(
+                "Не удалось подключиться к серверу обновлений. Проверьте подключение к интернету."
+            )
+        except Exception as e:
+            self.check_failed.emit(f"Ошибка при проверке обновлений: {e}")
+
+
+class UpdateDownloadWorker(QtCore.QThread):
+    """Фоновый поток загрузки файла обновления и проверки контрольной суммы SHA-256."""
+
+    progress = QtCore.pyqtSignal(int, int)
+    finished_ok = QtCore.pyqtSignal(str)
+    failed = QtCore.pyqtSignal(str)
+
+    def __init__(self, release_info: ReleaseInfo, dest_dir: Path, parent=None):
+        super().__init__(parent)
+        self.release_info = release_info
+        self.dest_dir = Path(dest_dir)
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        headers = {"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
+        target_path = self.dest_dir / self.release_info.asset_name
+        part_path = self.dest_dir / f"{self.release_info.asset_name}.part"
+        try:
+            self.dest_dir.mkdir(parents=True, exist_ok=True)
+            expected_sha256: Optional[str] = None
+            if self.release_info.checksums_url:
+                try:
+                    cs_resp = requests.get(
+                        self.release_info.checksums_url, headers=headers, timeout=10
+                    )
+                    if cs_resp.status_code == 200:
+                        sums = parse_sha256sums(cs_resp.text)
+                        expected_sha256 = (
+                            sums.get(self.release_info.asset_name)
+                            or sums.get(self.release_info.asset_name.lower())
+                        )
+                except Exception:
+                    expected_sha256 = None
+
+            with requests.get(
+                self.release_info.asset_url, headers=headers, stream=True, timeout=20
+            ) as resp:
+                if resp.status_code != 200:
+                    self.failed.emit(
+                        f"Не удалось скачать обновление (код ответа {resp.status_code})."
+                    )
+                    return
+
+                total = int(
+                    resp.headers.get("Content-Length")
+                    or self.release_info.asset_size
+                    or 0
+                )
+                done = 0
+                hasher = hashlib.sha256()
+
+                with open(part_path, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if self._cancelled:
+                            break
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        hasher.update(chunk)
+                        done += len(chunk)
+                        self.progress.emit(done, total)
+
+            if self._cancelled:
+                if part_path.exists():
+                    part_path.unlink(missing_ok=True)
+                self.failed.emit("Загрузка обновления отменена пользователем.")
+                return
+
+            actual_sha256 = hasher.hexdigest().lower()
+            if expected_sha256 and actual_sha256 != expected_sha256:
+                if part_path.exists():
+                    part_path.unlink(missing_ok=True)
+                self.failed.emit(
+                    "Контрольная сумма загруженного файла не совпала. Установка прервана из соображений безопасности."
+                )
+                return
+
+            if target_path.exists():
+                target_path.unlink(missing_ok=True)
+            part_path.replace(target_path)
+            self.finished_ok.emit(str(target_path))
+        except requests.RequestException:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            self.failed.emit("Связь прервалась во время загрузки обновления.")
+        except Exception as e:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            self.failed.emit(f"Ошибка при загрузке обновления: {e}")
+
+
+class UpdateDialog(QtWidgets.QDialog):
+    """Окно уведомления, загрузки и установки новой версии программы."""
+
+    ready_to_restart = QtCore.pyqtSignal()
+
+    def __init__(self, release_info: ReleaseInfo, parent=None, is_dark: bool = True):
+        super().__init__(parent)
+        self.release_info = release_info
+        self.is_dark = bool(is_dark)
+        self.download_worker: Optional[UpdateDownloadWorker] = None
+        self.skipped_requested = False
+
+        self.setWindowTitle("Доступно обновление программы")
+        self.resize(560, 420)
+        self._init_ui()
+        self._apply_theme()
+
+    def _init_ui(self):
+        root = QtWidgets.QVBoxLayout(self)
+        root.setSpacing(10)
+
+        lbl_title = QtWidgets.QLabel(
+            f"Доступна новая версия программы: {self.release_info.version}"
+        )
+        font_title = lbl_title.font()
+        font_title.setPointSize(12)
+        font_title.setBold(True)
+        lbl_title.setFont(font_title)
+        root.addWidget(lbl_title)
+
+        kind_text = (
+            "установщик программы"
+            if self.release_info.is_installer
+            else "переносимая сборка"
+        )
+        lbl_meta = QtWidgets.QLabel(
+            f"Текущая версия: {APP_VERSION}  →  Новая версия: {self.release_info.version}   "
+            f"({kind_text}, {_format_size_mb(self.release_info.asset_size)})"
+        )
+        lbl_meta.setWordWrap(True)
+        root.addWidget(lbl_meta)
+
+        lbl_notes_caption = QtWidgets.QLabel("Что изменилось в выпуске:")
+        root.addWidget(lbl_notes_caption)
+
+        self.notes_view = QtWidgets.QPlainTextEdit()
+        self.notes_view.setReadOnly(True)
+        notes_text = self.release_info.notes or "Описание изменений не указано."
+        self.notes_view.setPlainText(notes_text)
+        root.addWidget(self.notes_view, 1)
+
+        self.lbl_status = QtWidgets.QLabel("")
+        self.lbl_status.setVisible(False)
+        self.lbl_status.setWordWrap(True)
+        root.addWidget(self.lbl_status)
+
+        self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setRange(0, 100)
+        root.addWidget(self.progress_bar)
+
+        btn_row = QtWidgets.QHBoxLayout()
+
+        self.btn_open_page = QtWidgets.QPushButton("Открыть страницу выпуска")
+        self.btn_open_page.clicked.connect(self._open_release_page)
+        btn_row.addWidget(self.btn_open_page)
+
+        self.btn_skip = QtWidgets.QPushButton("Пропустить эту версию")
+        self.btn_skip.clicked.connect(self._on_skip_clicked)
+        btn_row.addWidget(self.btn_skip)
+
+        btn_row.addStretch()
+
+        self.btn_later = QtWidgets.QPushButton("Позже")
+        self.btn_later.clicked.connect(self._on_later_or_cancel)
+        btn_row.addWidget(self.btn_later)
+
+        self.btn_update = QtWidgets.QPushButton("Обновить сейчас")
+        self.btn_update.setDefault(True)
+        self.btn_update.clicked.connect(self._on_update_clicked)
+        btn_row.addWidget(self.btn_update)
+
+        root.addLayout(btn_row)
+
+    def _apply_theme(self):
+        if self.is_dark:
+            self.setStyleSheet(
+                """
+                QDialog { background-color: #16171d; color: #edf2f4; }
+                QLabel { color: #edf2f4; }
+                QPlainTextEdit {
+                    background-color: #1e1f29; color: #edf2f4;
+                    border: 1px solid #2d2f3d; border-radius: 6px; padding: 8px;
+                }
+                QProgressBar {
+                    border: 1px solid #2d2f3d; border-radius: 4px;
+                    background-color: #1e1f29; color: #edf2f4; text-align: center;
+                }
+                QProgressBar::chunk { background-color: #2d6a4f; border-radius: 3px; }
+                QPushButton {
+                    background-color: #262936; color: #edf2f4;
+                    border: 1px solid #3a3f52; border-radius: 5px; padding: 6px 12px;
+                }
+                QPushButton:hover { background-color: #323646; }
+                QPushButton:default { background-color: #2d6a4f; border-color: #40916c; font-weight: 600; }
+                QPushButton:default:hover { background-color: #357a5b; }
+                """
+            )
+        else:
+            self.setStyleSheet(
+                """
+                QDialog { background-color: #f8f9fa; color: #212529; }
+                QLabel { color: #212529; }
+                QPlainTextEdit {
+                    background-color: #ffffff; color: #212529;
+                    border: 1px solid #ced4da; border-radius: 6px; padding: 8px;
+                }
+                QProgressBar {
+                    border: 1px solid #ced4da; border-radius: 4px;
+                    background-color: #ffffff; color: #212529; text-align: center;
+                }
+                QProgressBar::chunk { background-color: #1b4332; border-radius: 3px; }
+                QPushButton {
+                    background-color: #e9ecef; color: #212529;
+                    border: 1px solid #ced4da; border-radius: 5px; padding: 6px 12px;
+                }
+                QPushButton:hover { background-color: #dee2e6; }
+                QPushButton:default { background-color: #1b4332; color: #ffffff; border-color: #1b4332; font-weight: 600; }
+                QPushButton:default:hover { background-color: #2d6a4f; }
+                """
+            )
+
+    def _open_release_page(self):
+        url = self.release_info.html_url or GITHUB_RELEASES_URL
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+
+    def _on_skip_clicked(self):
+        self.skipped_requested = True
+        self.reject()
+
+    def _on_later_or_cancel(self):
+        if self.download_worker is not None and self.download_worker.isRunning():
+            self.btn_later.setEnabled(False)
+            self.lbl_status.setText("Отмена загрузки...")
+            self.download_worker.cancel()
+        else:
+            self.reject()
+
+    def _on_update_clicked(self):
+        if self.download_worker is not None and self.download_worker.isRunning():
+            return
+
+        if is_frozen_app():
+            dest_dir = Path(tempfile.gettempdir()) / "VisionUpdate"
+        else:
+            dest_dir = Path.home() / "Downloads"
+
+        self.btn_update.setEnabled(False)
+        self.btn_skip.setEnabled(False)
+        self.btn_later.setText("Отменить загрузку")
+        self.lbl_status.setVisible(True)
+        self.lbl_status.setText("Подготовка к загрузке обновления...")
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 0)
+
+        self.download_worker = UpdateDownloadWorker(self.release_info, dest_dir, parent=self)
+        self.download_worker.progress.connect(self._on_download_progress)
+        self.download_worker.finished_ok.connect(self._on_download_finished)
+        self.download_worker.failed.connect(self._on_download_failed)
+        self.download_worker.start()
+
+    def _on_download_progress(self, done: int, total: int):
+        if total > 0:
+            self.progress_bar.setRange(0, 100)
+            pct = max(0, min(100, int((done * 100) / total)))
+            self.progress_bar.setValue(pct)
+            self.lbl_status.setText(
+                f"Загрузка: {_format_size_mb(done)} из {_format_size_mb(total)} ({pct}%)"
+            )
+        else:
+            self.progress_bar.setRange(0, 0)
+            self.lbl_status.setText(f"Загружено: {_format_size_mb(done)}")
+
+    def _on_download_failed(self, msg: str):
+        self.lbl_status.setText(msg)
+        self.progress_bar.setVisible(False)
+        self.btn_update.setEnabled(True)
+        self.btn_skip.setEnabled(True)
+        self.btn_later.setEnabled(True)
+        self.btn_later.setText("Позже")
+
+    def _on_download_finished(self, file_path_str: str):
+        downloaded = Path(file_path_str)
+        if not is_frozen_app():
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(100)
+            self.lbl_status.setText(f"Файл сохранён: {downloaded}")
+            QtWidgets.QMessageBox.information(
+                self,
+                "Обновление загружено",
+                "Программа запущена из исходного кода, поэтому файл обновления сохранён в папку загрузок:\n"
+                f"{downloaded}\n\nЗапустите его вручную или обновите репозиторий через git.",
+            )
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(downloaded.parent)))
+            self.accept()
+            return
+
+        self.lbl_status.setText("Проверка несохранённых данных и запуск установки...")
+        parent_win = self.parent()
+        if parent_win is not None and hasattr(parent_win, "prepare_for_update_restart"):
+            if not parent_win.prepare_for_update_restart():
+                self.lbl_status.setText("Обновление отложено: отменено сохранение текущего проекта.")
+                self.btn_update.setEnabled(True)
+                self.btn_skip.setEnabled(True)
+                self.btn_later.setEnabled(True)
+                self.btn_later.setText("Позже")
+                return
+
+        try:
+            if _INSTALLER_RE.match(downloaded.name):
+                ok = launch_installer_update(downloaded)
+            else:
+                ok = launch_portable_zip_update(
+                    downloaded,
+                    app_dir=get_app_base_dir(),
+                    exe_path=Path(sys.executable).resolve(),
+                    current_pid=os.getpid(),
+                )
+        except Exception as e:
+            ok = False
+            self._on_download_failed(f"Не удалось запустить установку обновления: {e}")
+            return
+
+        if not ok:
+            self._on_download_failed("Не удалось запустить установку загруженного обновления.")
+            return
+
+        self.ready_to_restart.emit()
+        self.accept()
+
+    def closeEvent(self, event: QtGui.QCloseEvent):
+        if self.download_worker is not None and self.download_worker.isRunning():
+            self.download_worker.cancel()
+            self.download_worker.wait(3000)
+        super().closeEvent(event)
