@@ -28,6 +28,7 @@ from version import (
     GITHUB_API_LATEST_RELEASE,
     GITHUB_RELEASES_URL,
     get_app_base_dir,
+    get_user_data_dir,
     is_frozen_app,
     is_installed_app,
 )
@@ -180,11 +181,17 @@ def _format_size_mb(size_bytes: int) -> str:
     return f"{mb:.1f} МБ"
 
 
-def _win_creation_flags() -> int:
+def _win_hidden_console_flags() -> int:
+    """Флаги запуска скрытой консольной утилиты (без одновременного DETACHED_PROCESS)."""
     flags = 0
-    for attr in ("CREATE_NO_WINDOW", "DETACHED_PROCESS"):
+    for attr in ("CREATE_NO_WINDOW", "CREATE_NEW_PROCESS_GROUP"):
         flags |= int(getattr(subprocess, attr, 0))
     return flags
+
+
+def _win_detached_gui_flags() -> int:
+    """Флаги запуска независимого графического процесса (установщик .exe)."""
+    return int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
 
 
 def launch_installer_update(installer_path: Path) -> bool:
@@ -203,7 +210,10 @@ def launch_installer_update(installer_path: Path) -> bool:
     subprocess.Popen(
         cmd,
         cwd=str(installer.parent),
-        creationflags=_win_creation_flags(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=_win_detached_gui_flags(),
         close_fds=True,
     )
     return True
@@ -214,6 +224,7 @@ def launch_portable_zip_update(
     app_dir: Path,
     exe_path: Path,
     current_pid: int,
+    relaunch: bool = True,
 ) -> bool:
     """
     Распаковывает переносимое обновление во временную папку и запускает фоновый сценарий,
@@ -243,46 +254,86 @@ def launch_portable_zip_update(
     if not (source_root / target_exe.name).exists():
         return False
 
+    log_file = get_user_data_dir() / "logs" / "update.log"
     ps_script = work_dir / "apply_update.ps1"
+    ps_work = str(work_dir).replace("'", "''")
     ps_src = str(source_root).replace("'", "''")
     ps_dst = str(target_dir).replace("'", "''")
     ps_exe = str(target_exe).replace("'", "''")
     ps_stage = str(stage_dir).replace("'", "''")
     ps_zip = str(zpath).replace("'", "''")
+    ps_log = str(log_file).replace("'", "''")
+    ps_relaunch = "$true" if relaunch else "$false"
 
-    script_body = f"""$ErrorActionPreference = 'SilentlyContinue'
+    script_body = f"""$ErrorActionPreference = 'Continue'
+$workDir = '{ps_work}'
+$src = '{ps_src}'
+$dst = '{ps_dst}'
+$exe = '{ps_exe}'
+$stageDir = '{ps_stage}'
+$zipFile = '{ps_zip}'
+$logFile = '{ps_log}'
+$shouldRelaunch = {ps_relaunch}
 $pidToWait = {int(current_pid)}
-for ($i = 0; $i -lt 120; $i++) {{
+
+try {{
+    $logDir = Split-Path -Parent $logFile
+    if (-not (Test-Path $logDir)) {{ New-Item -ItemType Directory -Path $logDir -Force | Out-Null }}
+}} catch {{}}
+
+function Write-UpdateLog([string]$msg) {{
+    try {{
+        Add-Content -Path $logFile -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] " + $msg) -Encoding UTF8
+    }} catch {{}}
+}}
+
+Write-UpdateLog "Start portable update PID=$pidToWait src=$src dst=$dst"
+
+for ($i = 0; $i -lt 240; $i++) {{
     $proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
     if (-not $proc) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
-Start-Sleep -Milliseconds 300
-
-$src = '{ps_src}'
-$dst = '{ps_dst}'
-$exe = '{ps_exe}'
-
-$internalDst = Join-Path $dst '_internal'
-$internalSrc = Join-Path $src '_internal'
-if ((Test-Path $internalSrc) -and (Test-Path $internalDst)) {{
-    Remove-Item -Path $internalDst -Recurse -Force
-}}
-
-Get-ChildItem -Path $src -Force | ForEach-Object {{
-    if ($_.Name -eq 'dropdown_choices.json') {{
-        $existingJson = Join-Path $dst 'dropdown_choices.json'
-        if (Test-Path $existingJson) {{ return }}
-    }}
-    Copy-Item -Path $_.FullName -Destination $dst -Recurse -Force
-}}
+Start-Sleep -Milliseconds 350
 
 if (Test-Path $exe) {{
-    Start-Process -FilePath $exe -WorkingDirectory $dst
+    for ($k = 0; $k -lt 60; $k++) {{
+        try {{
+            $fs = [System.IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
+            $fs.Close()
+            break
+        }} catch {{
+            Start-Sleep -Milliseconds 250
+        }}
+    }}
 }}
 
-Remove-Item -Path '{ps_stage}' -Recurse -Force
-Remove-Item -Path '{ps_zip}' -Force
+$userJson = Join-Path $dst 'dropdown_choices.json'
+$savedJson = $null
+if (Test-Path $userJson) {{
+    $savedJson = Join-Path $workDir 'dropdown_choices.user.json'
+    Copy-Item -Path $userJson -Destination $savedJson -Force -ErrorAction SilentlyContinue
+}}
+
+& robocopy $src $dst /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+$rc = $LASTEXITCODE
+Write-UpdateLog "robocopy exit code: $rc"
+
+if ($rc -lt 8) {{
+    if ($savedJson -and (Test-Path $savedJson)) {{
+        Copy-Item -Path $savedJson -Destination $userJson -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $savedJson -Force -ErrorAction SilentlyContinue
+    }}
+    if ($shouldRelaunch -and (Test-Path $exe)) {{
+        Write-UpdateLog "Relaunching $exe"
+        Start-Process -FilePath $exe -WorkingDirectory $dst
+    }}
+    Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $zipFile -Force -ErrorAction SilentlyContinue
+    Write-UpdateLog "Update completed successfully"
+}} else {{
+    Write-UpdateLog "Update failed with robocopy exit code $rc"
+}}
 """
     ps_script.write_text(script_body, encoding="utf-8-sig")
 
@@ -298,7 +349,10 @@ Remove-Item -Path '{ps_zip}' -Force
             str(ps_script),
         ],
         cwd=str(work_dir),
-        creationflags=_win_creation_flags(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=_win_hidden_console_flags(),
         close_fds=True,
     )
     return True
@@ -666,6 +720,8 @@ class UpdateDialog(QtWidgets.QDialog):
                 return
 
         try:
+            self.lbl_status.setText("Распаковка и подготовка обновления...")
+            QtWidgets.QApplication.processEvents()
             if _INSTALLER_RE.match(downloaded.name):
                 ok = launch_installer_update(downloaded)
             else:

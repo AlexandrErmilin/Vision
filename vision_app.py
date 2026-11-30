@@ -2642,7 +2642,8 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         return False
 
     def _on_update_ready_to_restart(self):
-        self.close()
+        QtCore.QTimer.singleShot(0, self.close)
+        QtCore.QTimer.singleShot(150, QtWidgets.QApplication.quit)
 
     def _return_focus_to_navigation(self, _text: str = ""):
         """После подтверждения ввода по Enter возвращает фокус в таблицу для навигации стрелками и WASD."""

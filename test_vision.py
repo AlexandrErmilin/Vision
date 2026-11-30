@@ -2142,11 +2142,13 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.3.2, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.3.1, Auto-Updater & Launcher ---")
+        import time
+        import zipfile
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.3.2"
+        assert ver_mod.APP_VERSION == "2.3.1"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()
@@ -2201,7 +2203,47 @@ def run_vision_tests():
 
         upd_dlg_light = upd_mod.UpdateDialog(rel_zip, parent=win, is_dark=False)
         upd_dlg_light.close()
-        print("[Pass] Version 2.3.1, auto-updater parsing, SHA-256sums, and UpdateDialog verified.")
+
+        # Real end-to-end portable ZIP update execution via detached hidden PowerShell + robocopy
+        e2e_root = test_dir / "e2e_portable_update"
+        mock_app = e2e_root / "Vision"
+        (mock_app / "_internal").mkdir(parents=True, exist_ok=True)
+        (mock_app / "Vision.exe").write_text("OLD_2.3.1", encoding="utf-8")
+        (mock_app / "_internal" / "old.dll").write_text("old", encoding="utf-8")
+        (mock_app / "dropdown_choices.json").write_text("USER_CUSTOM", encoding="utf-8")
+
+        mock_zip = e2e_root / "Vision_2.3.2_win64.zip"
+        with zipfile.ZipFile(mock_zip, "w") as zf:
+            zf.writestr("Vision/Vision.exe", "NEW_2.3.2")
+            zf.writestr("Vision/_internal/new.dll", "new")
+            zf.writestr("Vision/dropdown_choices.json", "DEFAULT")
+
+        launched_ok = upd_mod.launch_portable_zip_update(
+            mock_zip,
+            app_dir=mock_app,
+            exe_path=mock_app / "Vision.exe",
+            current_pid=999999,
+            relaunch=False,
+        )
+        assert launched_ok is True, "launch_portable_zip_update should launch updater script"
+
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if (
+                (mock_app / "Vision.exe").exists()
+                and (mock_app / "Vision.exe").read_text(encoding="utf-8") == "NEW_2.3.2"
+                and not mock_zip.exists()
+            ):
+                break
+            time.sleep(0.25)
+
+        assert (mock_app / "Vision.exe").read_text(encoding="utf-8") == "NEW_2.3.2", "Vision.exe was not replaced by portable updater!"
+        assert (mock_app / "_internal" / "new.dll").exists(), "New _internal/new.dll must exist after update"
+        assert not (mock_app / "_internal" / "old.dll").exists(), "Stale _internal/old.dll must be removed by mirror"
+        assert (mock_app / "dropdown_choices.json").read_text(encoding="utf-8") == "USER_CUSTOM", "User dropdown_choices.json must be preserved!"
+        assert not mock_zip.exists(), "Downloaded update ZIP must be cleaned up after success"
+
+        print("[Pass] Version, auto-updater parsing, SHA-256sums, UpdateDialog, and real portable ZIP update verified.")
 
         if win.table_model:
             win.table_model.is_dirty = False
