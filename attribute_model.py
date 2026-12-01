@@ -44,6 +44,16 @@ DEFAULT_COLUMNS = [
     'photos'
 ]
 
+NUMERIC_STANDARD_COLUMNS = (
+    'Diam_cm',
+    'Height_m',
+    'Crown_Area_m2',
+    'X',
+    'Y',
+    'Lat',
+    'Lon',
+)
+
 COLUMN_HEADERS_RU = {
     'FileName': 'Имя файла',
     'LifeForm': 'Жизненная форма',
@@ -352,6 +362,7 @@ class TreeTableModel(QtCore.QAbstractTableModel):
             else:
                 val = str(value).strip()
 
+            self._ensure_column_accepts_value(col_name, val)
             self._df.at[row_idx, col_name] = val
             self.is_dirty = True
             if col_name == 'Status':
@@ -370,6 +381,33 @@ class TreeTableModel(QtCore.QAbstractTableModel):
             return True
         except (ValueError, TypeError):
             return False
+
+    def _ensure_column_accepts_value(self, col_name: str, val: Any) -> None:
+        """Приводит dtype столбца DataFrame в pandas 3.x к совместимому с записываемым значением."""
+        if col_name not in self._df.columns:
+            return
+        col_dtype = self._df[col_name].dtype
+        if col_name in NUMERIC_STANDARD_COLUMNS:
+            if not pd.api.types.is_float_dtype(col_dtype):
+                series = self._df[col_name].astype(str).str.replace(',', '.', regex=False).str.strip()
+                self._df[col_name] = pd.to_numeric(series, errors='coerce').astype('float64')
+            return
+        if isinstance(val, (float, np.floating)) or pd.isna(val):
+            if not pd.api.types.is_float_dtype(col_dtype) and col_dtype != object:
+                if pd.api.types.is_integer_dtype(col_dtype):
+                    self._df[col_name] = self._df[col_name].astype('float64')
+                else:
+                    raw = self._df[col_name]
+                    parsed = pd.to_numeric(raw.astype(str).str.replace(',', '.', regex=False).str.strip(), errors='coerce')
+                    non_empty = raw.notna() & (raw.astype(str).str.strip() != '')
+                    if bool((non_empty & parsed.isna()).any()):
+                        self._df[col_name] = raw.astype(object)
+                    else:
+                        self._df[col_name] = parsed.astype('float64')
+            return
+        if isinstance(val, str):
+            if col_dtype != object and not pd.api.types.is_string_dtype(col_dtype):
+                self._df[col_name] = self._df[col_name].astype(object)
 
     def get_row_dict(self, row: int) -> Dict[str, Any]:
         if 0 <= row < len(self._df):
@@ -392,7 +430,12 @@ class TreeTableModel(QtCore.QAbstractTableModel):
                         except Exception:
                             is_same = False
                     if not is_same:
-                        self._df.at[row_idx, k] = v
+                        self._ensure_column_accepts_value(k, v)
+                        try:
+                            self._df.at[row_idx, k] = v
+                        except (TypeError, ValueError):
+                            self._df[k] = self._df[k].astype(object)
+                            self._df.at[row_idx, k] = v
                         changed = True
             if changed:
                 self.is_dirty = True
@@ -640,7 +683,12 @@ class ProjectDataManager:
         # Гарантируем наличие необходимых колонок
         for col in DEFAULT_COLUMNS:
             if col not in self.df.columns:
-                self.df[col] = "" if col not in ['Diam_cm', 'Height_m', 'Crown_Area_m2', 'X', 'Y', 'Lat', 'Lon'] else 0.0
+                self.df[col] = "" if col not in NUMERIC_STANDARD_COLUMNS else 0.0
+
+        for nc in NUMERIC_STANDARD_COLUMNS:
+            if nc in self.df.columns:
+                s_norm = self.df[nc].astype(str).str.replace(',', '.', regex=False).str.strip()
+                self.df[nc] = pd.to_numeric(s_norm, errors='coerce').fillna(0.0).astype('float64')
 
         string_cols = ['FileName', 'LifeForm', 'Species', 'Status', 'Habitus', 'Crown_Defects', 'Stem_Defects', 'Comment', 'photos']
         for sc in string_cols:
@@ -1221,6 +1269,15 @@ class ProjectDataManager:
             }
 
         # 5. Выполнение перемещений файлов методом двух фаз через temp_dir
+        target_csv_chk = self.csv_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.csv")
+        target_xlsx_chk = self.xlsx_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.xlsx")
+        target_gpkg_chk = self.gpkg_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.gpkg")
+        lock_err = self._check_paths_writable(
+            [target_csv_chk, target_xlsx_chk if openpyxl is not None else None, target_gpkg_chk if gpd is not None else None, self.camera_meta_path]
+        )
+        if lock_err:
+            return False, lock_err
+
         if file_moves:
             seen_srcs = set()
             seen_dsts = set()
@@ -1245,10 +1302,13 @@ class ProjectDataManager:
             file_moves = dedup_moves
 
         if file_moves:
-            temp_dir = self.project_dir / f"_tmp_ren_{uuid.uuid4().hex[:8]}"
+            run_id = uuid.uuid4().hex[:8]
+            temp_dir = self.project_dir / f"_tmp_ren_{run_id}"
             temp_dir.mkdir(parents=True, exist_ok=True)
+            orphan_dir = self.project_dir / f"_orphans_backup_{run_id}"
             temp_stage: List[Tuple[Path, Path, Path]] = [] # (temp_path, final_dest, orig_src)
             moved_to_dst: List[Tuple[Path, Path]] = []
+            moved_orphans: List[Tuple[Path, Path]] = [] # (orphan_bak, orig_dst)
 
             try:
                 # Фаза 1: Перемещение в temp_dir
@@ -1257,16 +1317,24 @@ class ProjectDataManager:
                     shutil.move(str(src), str(tmp_file))
                     temp_stage.append((tmp_file, dst, src))
 
-                # Фаза 2: Перемещение из temp_dir в финальное место
+                # Фаза 2: Перемещение из temp_dir в финальное место (без удаления неучтённых файлов)
                 for tmp_file, dst, src in temp_stage:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     if dst.exists():
-                        dst.unlink()
+                        try:
+                            rel_dst = dst.relative_to(self.project_dir)
+                        except ValueError:
+                            rel_dst = Path(dst.name)
+                        orphan_bak = orphan_dir / rel_dst
+                        orphan_bak.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(dst), str(orphan_bak))
+                        moved_orphans.append((orphan_bak, dst))
                     shutil.move(str(tmp_file), str(dst))
                     moved_to_dst.append((dst, src))
 
             except Exception as e:
                 # Аварийный откат в две фазы для исключения коллизий имен
+                rollback_failed = False
                 rb_stage: List[Tuple[Path, Path]] = []
                 for idx, (dst, src) in enumerate(moved_to_dst):
                     if dst.exists():
@@ -1275,7 +1343,7 @@ class ProjectDataManager:
                             shutil.move(str(dst), str(rb_tmp))
                             rb_stage.append((rb_tmp, src))
                         except Exception:
-                            pass
+                            rollback_failed = True
                 for tmp_file, dst, src in temp_stage:
                     if tmp_file.exists():
                         rb_stage.append((tmp_file, src))
@@ -1285,11 +1353,38 @@ class ProjectDataManager:
                             orig_src.parent.mkdir(parents=True, exist_ok=True)
                             shutil.move(str(tmp_f), str(orig_src))
                         except Exception:
-                            pass
-                shutil.rmtree(str(temp_dir), ignore_errors=True)
-                return False, f"Ошибка при перемещении файлов: {e}"
+                            rollback_failed = True
+                for orphan_bak, orig_dst in reversed(moved_orphans):
+                    if orphan_bak.exists() and not orig_dst.exists():
+                        try:
+                            orig_dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(orphan_bak), str(orig_dst))
+                        except Exception:
+                            rollback_failed = True
+                if orphan_dir.exists():
+                    try:
+                        if not any(orphan_dir.rglob("*")):
+                            shutil.rmtree(str(orphan_dir), ignore_errors=True)
+                    except Exception:
+                        pass
+                has_leftovers = False
+                try:
+                    has_leftovers = temp_dir.exists() and any(temp_dir.rglob("*"))
+                except Exception:
+                    has_leftovers = True
+                if not rollback_failed and not has_leftovers:
+                    shutil.rmtree(str(temp_dir), ignore_errors=True)
+                    return False, f"Ошибка при перемещении файлов: {e}"
+                return False, (
+                    f"Ошибка при перемещении файлов: {e}. "
+                    f"Некоторые файлы не удалось вернуть автоматически — они сохранены в {temp_dir}"
+                )
             finally:
-                shutil.rmtree(str(temp_dir), ignore_errors=True)
+                try:
+                    if temp_dir.exists() and not any(temp_dir.rglob("*")):
+                        shutil.rmtree(str(temp_dir), ignore_errors=True)
+                except Exception:
+                    pass
 
             # 5.1 Обновление camera_meta при перемещении файлов с раздельными маппингами
             if self.camera_meta and file_moves:
@@ -1368,8 +1463,10 @@ class ProjectDataManager:
                 try:
                     import json
                     target_meta_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(target_meta_path, 'w', encoding='utf-8') as f:
+                    tmp_meta = target_meta_path.with_name(f".{target_meta_path.stem}.tmp_{uuid.uuid4().hex[:8]}.json")
+                    with open(tmp_meta, 'w', encoding='utf-8') as f:
                         json.dump(self.camera_meta, f, indent=2, ensure_ascii=False)
+                    self._atomic_replace_with_backup(tmp_meta, target_meta_path, '.json.bak')
                     self.camera_meta_path = target_meta_path
                 except Exception as ex_cm:
                     print(f"Предупреждение: не удалось сохранить обновленный camera_meta.json: {ex_cm}")
@@ -1411,96 +1508,135 @@ class ProjectDataManager:
 
         return True, f"Успешно перенумеровано {len(self.df)} объектов. {msg}"
 
+    def _check_paths_writable(self, paths: List[Optional[Path]]) -> Optional[str]:
+        """Проверяет доступность существующих файлов для записи до изменения данных на диске."""
+        for p in paths:
+            if p is None:
+                continue
+            try:
+                path_obj = Path(p)
+                if path_obj.exists() and path_obj.is_file():
+                    with open(path_obj, 'r+b'):
+                        pass
+            except (PermissionError, OSError):
+                return (
+                    f"Файл '{Path(p).name}' заблокирован другой программой "
+                    f"(например, Excel или QGIS). Закройте его и повторите попытку."
+                )
+        return None
+
+    @staticmethod
+    def _atomic_replace_with_backup(src_tmp: Path, dst: Path, bak_suffix: str) -> None:
+        """Создаёт резервную копию существующего файла и атомарно заменяет его временным."""
+        if dst.exists():
+            shutil.copy2(str(dst), str(dst.with_suffix(bak_suffix)))
+        os.replace(str(src_tmp), str(dst))
+
     def save_changes(self, updated_df: pd.DataFrame) -> Tuple[bool, str]:
-        """Сохраняет обновленную таблицу во все существующие форматы проекта (.csv, .xlsx, .gpkg)."""
+        """Атомарно сохраняет обновлённую таблицу во все существующие форматы проекта (.csv, .xlsx, .gpkg)."""
         messages = []
+        staged: List[Tuple[Path, Path, str, str]] = []
         try:
-            # Подготовка таблицы без колонки geometry для CSV и Excel
             export_df = updated_df.drop(columns=['geometry'], errors='ignore')
+            uid = uuid.uuid4().hex[:8]
 
-            # 1. Сохранение CSV
             target_csv = self.csv_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.csv")
-            if target_csv.exists():
-                shutil.copy2(str(target_csv), str(target_csv.with_suffix('.csv.bak')))
-            export_df.to_csv(target_csv, index=False, encoding='utf-8-sig')
-            self.csv_path = target_csv
-            messages.append("CSV")
+            target_xlsx = (
+                self.xlsx_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.xlsx")
+                if openpyxl is not None
+                else None
+            )
 
-            # 2. Сохранение XLSX
-            if openpyxl is not None:
-                target_xlsx = self.xlsx_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.xlsx")
-                if target_xlsx.exists():
-                    shutil.copy2(str(target_xlsx), str(target_xlsx.with_suffix('.xlsx.bak')))
-                with pd.ExcelWriter(target_xlsx, engine='openpyxl') as writer:
+            target_gpkg = None
+            has_existing_gpkg = self.gpkg_path is not None and self.gpkg_path.exists()
+            has_crs_and_geom = self.crs is not None and 'geometry' in updated_df.columns
+            if gpd is not None and (has_existing_gpkg or has_crs_and_geom):
+                target_gpkg = self.gpkg_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.gpkg")
+
+            lock_err = self._check_paths_writable([target_csv, target_xlsx, target_gpkg])
+            if lock_err:
+                return False, lock_err
+
+            # 1. Подготовка временного CSV
+            tmp_csv = target_csv.with_name(f".{target_csv.stem}.tmp_{uid}.csv")
+            export_df.to_csv(tmp_csv, index=False, encoding='utf-8-sig')
+            staged.append((tmp_csv, target_csv, '.csv.bak', 'CSV'))
+
+            # 2. Подготовка временного XLSX
+            if target_xlsx is not None:
+                tmp_xlsx = target_xlsx.with_name(f".{target_xlsx.stem}.tmp_{uid}.xlsx")
+                with pd.ExcelWriter(tmp_xlsx, engine='openpyxl') as writer:
                     export_df.to_excel(writer, sheet_name='Tree', index=False)
-                self.xlsx_path = target_xlsx
-                messages.append("Excel")
+                staged.append((tmp_xlsx, target_xlsx, '.xlsx.bak', 'Excel'))
 
-            # 3. Сохранение GPKG
-            if gpd is not None:
-                has_existing_gpkg = self.gpkg_path is not None and self.gpkg_path.exists()
-                has_crs_and_geom = self.crs is not None and 'geometry' in updated_df.columns
-                if has_existing_gpkg or has_crs_and_geom:
-                    target_gpkg = self.gpkg_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.gpkg")
-                    try:
-                        if target_gpkg.exists():
-                            shutil.copy2(str(target_gpkg), str(target_gpkg.with_suffix('.gpkg.bak')))
+            # 3. Подготовка временного GPKG (без предварительного удаления оригинала)
+            if target_gpkg is not None:
+                crs_to_use = self.crs
+                if crs_to_use is None and 'WGS' in target_gpkg.name:
+                    crs_to_use = "EPSG:4326"
 
-                        crs_to_use = self.crs
-                        if crs_to_use is None and 'WGS' in target_gpkg.name:
-                            crs_to_use = "EPSG:4326"
+                gdf_to_save = None
+                if 'geometry' in updated_df.columns:
+                    geom_series = updated_df['geometry']
+                    if geom_series is not None and len(geom_series) > 0 and isinstance(geom_series.iloc[0], str):
+                        try:
+                            import shapely.wkt
+                            geom_series = geom_series.apply(
+                                lambda v: shapely.wkt.loads(v)
+                                if isinstance(v, str) and v.startswith(('POINT', 'POLYGON', 'LINESTRING'))
+                                else v
+                            )
+                        except Exception:
+                            pass
+                    gdf_to_save = gpd.GeoDataFrame(updated_df, geometry=geom_series, crs=crs_to_use)
+                elif target_gpkg.exists():
+                    orig_gdf = gpd.read_file(target_gpkg)
+                    gpkg_crs = orig_gdf.crs or crs_to_use
+                    if gpkg_crs is None and 'WGS' in target_gpkg.name:
+                        gpkg_crs = "EPSG:4326"
+                    if 'FileName' in orig_gdf.columns and 'FileName' in export_df.columns:
+                        fn_to_geom = dict(zip(orig_gdf['FileName'], orig_gdf.geometry))
+                        aligned_geom = [fn_to_geom.get(fn, None) for fn in export_df['FileName']]
+                        if any(g is not None for g in aligned_geom):
+                            for i, g in enumerate(aligned_geom):
+                                if g is None and i < len(orig_gdf):
+                                    aligned_geom[i] = orig_gdf.geometry.iloc[i]
+                            gdf_to_save = gpd.GeoDataFrame(export_df, geometry=aligned_geom, crs=gpkg_crs)
+                        elif len(orig_gdf) == len(export_df):
+                            gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
+                        else:
+                            gdf_to_save = orig_gdf
+                    elif len(orig_gdf) == len(export_df):
+                        gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
+                    else:
+                        gdf_to_save = orig_gdf
 
-                        if 'geometry' in updated_df.columns:
-                            geom_series = updated_df['geometry']
-                            if geom_series is not None and len(geom_series) > 0 and isinstance(geom_series.iloc[0], str):
-                                try:
-                                    import shapely.wkt
-                                    geom_series = geom_series.apply(lambda v: shapely.wkt.loads(v) if isinstance(v, str) and v.startswith(('POINT', 'POLYGON', 'LINESTRING')) else v)
-                                except Exception:
-                                    pass
-                            gdf_to_save = gpd.GeoDataFrame(updated_df, geometry=geom_series, crs=crs_to_use)
-                            if gdf_to_save.crs is None and 'WGS' in target_gpkg.name:
-                                gdf_to_save.set_crs("EPSG:4326", inplace=True)
-                            target_gpkg.unlink(missing_ok=True)
-                            with warnings.catch_warnings():
-                                warnings.filterwarnings("ignore", message=r".*'crs' was not provided.*", category=UserWarning)
-                                gdf_to_save.to_file(str(target_gpkg), driver='GPKG', layer='Tree')
-                            self.gpkg_path = target_gpkg
-                            messages.append("GPKG")
-                        elif target_gpkg.exists():
-                            orig_gdf = gpd.read_file(target_gpkg)
-                            gpkg_crs = orig_gdf.crs or crs_to_use
-                            if gpkg_crs is None and 'WGS' in target_gpkg.name:
-                                gpkg_crs = "EPSG:4326"
-                            # Выравниваем геометрию по FileName (или по индексам при совпадении длины)
-                            if 'FileName' in orig_gdf.columns and 'FileName' in export_df.columns:
-                                fn_to_geom = dict(zip(orig_gdf['FileName'], orig_gdf.geometry))
-                                aligned_geom = [fn_to_geom.get(fn, None) for fn in export_df['FileName']]
-                                if any(g is not None for g in aligned_geom):
-                                    for i, g in enumerate(aligned_geom):
-                                        if g is None and i < len(orig_gdf):
-                                            aligned_geom[i] = orig_gdf.geometry.iloc[i]
-                                    gdf_to_save = gpd.GeoDataFrame(export_df, geometry=aligned_geom, crs=gpkg_crs)
-                                elif len(orig_gdf) == len(export_df):
-                                    gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
-                                else:
-                                    gdf_to_save = orig_gdf
-                            elif len(orig_gdf) == len(export_df):
-                                gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
-                            else:
-                                gdf_to_save = orig_gdf
-                            if gdf_to_save.crs is None and 'WGS' in target_gpkg.name:
-                                gdf_to_save.set_crs("EPSG:4326", inplace=True)
-                            target_gpkg.unlink(missing_ok=True)
-                            with warnings.catch_warnings():
-                                warnings.filterwarnings("ignore", message=r".*'crs' was not provided.*", category=UserWarning)
-                                gdf_to_save.to_file(str(target_gpkg), driver='GPKG', layer='Tree')
-                            self.gpkg_path = target_gpkg
-                            messages.append("GPKG")
-                    except Exception as ex:
-                        print(f"[Warning] Failed to save GPKG: {ex}")
+                if gdf_to_save is not None:
+                    if gdf_to_save.crs is None and 'WGS' in target_gpkg.name:
+                        gdf_to_save.set_crs("EPSG:4326", inplace=True)
+                    tmp_gpkg = target_gpkg.with_name(f".{target_gpkg.stem}.tmp_{uid}.gpkg")
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings("ignore", message=r".*'crs' was not provided.*", category=UserWarning)
+                        gdf_to_save.to_file(str(tmp_gpkg), driver='GPKG', layer='Tree')
+                    staged.append((tmp_gpkg, target_gpkg, '.gpkg.bak', 'GPKG'))
+
+            # Все временные файлы успешно записаны — атомарно подменяем оригиналы с созданием .bak
+            for tmp_p, dst_p, bak_ext, label in staged:
+                self._atomic_replace_with_backup(tmp_p, dst_p, bak_ext)
+                if label == 'CSV':
+                    self.csv_path = dst_p
+                elif label == 'Excel':
+                    self.xlsx_path = dst_p
+                elif label == 'GPKG':
+                    self.gpkg_path = dst_p
+                messages.append(label)
 
             self.df = updated_df.copy()
             return True, f"Успешно сохранены файлы: {', '.join(messages)}"
         except Exception as e:
+            for tmp_p, _dst_p, _bak, _lbl in staged:
+                try:
+                    tmp_p.unlink(missing_ok=True)
+                except Exception:
+                    pass
             return False, f"Ошибка при сохранении: {str(e)}"

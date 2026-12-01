@@ -2142,13 +2142,13 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.3.2, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.3.4, Auto-Updater & Launcher ---")
         import time
         import zipfile
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.3.2"
+        assert ver_mod.APP_VERSION == "2.3.4"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()
@@ -2244,6 +2244,240 @@ def run_vision_tests():
         assert not mock_zip.exists(), "Downloaded update ZIP must be cleaned up after success"
 
         print("[Pass] Version, auto-updater parsing, SHA-256sums, UpdateDialog, and real portable ZIP update verified.")
+
+        # --- Section 26: Critical Bug Fixes Verification ---
+        print("\n--- Testing Section 26: Critical Bug Fixes (v2.3.4) ---")
+
+        # 26.A: Repeated manual check_for_updates after finished UpdateCheckWorker deleteLater
+        orig_worker_run = upd_mod.UpdateCheckWorker.run
+        try:
+            upd_mod.UpdateCheckWorker.run = lambda self_w: self_w.up_to_date.emit(ver_mod.APP_VERSION)
+            orig_info = QtWidgets.QMessageBox.information
+            try:
+                QtWidgets.QMessageBox.information = lambda *a, **kw: QtWidgets.QMessageBox.StandardButton.Ok
+                win.check_for_updates(manual=False)
+                for _ in range(30):
+                    app.processEvents()
+                    if win._update_worker is None:
+                        break
+                    time.sleep(0.02)
+                assert win._update_worker is None, "_clear_update_worker must reset _update_worker on finished"
+                # Also simulate stale deleted worker reference before calling check_for_updates again
+                stale_w = upd_mod.UpdateCheckWorker(manual=False, parent=win)
+                stale_w.deleteLater()
+                win._update_worker = stale_w
+                app.processEvents()
+                win.check_for_updates(manual=True)
+                for _ in range(30):
+                    app.processEvents()
+                    if win._update_worker is None:
+                        break
+                    time.sleep(0.02)
+            finally:
+                QtWidgets.QMessageBox.information = orig_info
+        finally:
+            upd_mod.UpdateCheckWorker.run = orig_worker_run
+        print("[Pass] 26.A Repeated check_for_updates safely handles finished/deleted UpdateCheckWorker.")
+
+        # 26.B: pandas 3.1.0 strict int64 / StringDtype handling in setData, update_row_dict & CSV load
+        df_strict = pd.DataFrame({
+            "FileName": ["t_0001.las", "t_0002.las"],
+            "LifeForm": ["Дерево", "Дерево"],
+            "Species": ["Берёза", "Сосна"],
+            "Diam_cm": pd.Series([10, 20], dtype="int64"),
+            "Height_m": pd.Series(["5,5", "6,0"]),
+            "Crown_Area_m2": pd.Series([4, 8], dtype="int64"),
+            "Status": ["Хорошее", "Хорошее"],
+            "ExtraInt": pd.Series([1, 2], dtype="int64"),
+        })
+        m_strict = TreeTableModel(df_strict)
+        col_diam_s = m_strict._columns.index("Diam_cm")
+        col_h_s = m_strict._columns.index("Height_m")
+        assert m_strict.setData(m_strict.index(0, col_diam_s), 12.5) is True
+        assert abs(float(m_strict._df.at[m_strict._df.index[0], "Diam_cm"]) - 12.5) < 1e-6
+        m_strict.update_row_dict(0, {"Diam_cm": 14.75, "Height_m": 7.25, "Crown_Area_m2": 9.5})
+        assert abs(float(m_strict._df.at[m_strict._df.index[0], "Diam_cm"]) - 14.75) < 1e-6
+        assert abs(float(m_strict._df.at[m_strict._df.index[0], "Height_m"]) - 7.25) < 1e-6
+        assert abs(float(m_strict._df.at[m_strict._df.index[0], "Crown_Area_m2"]) - 9.5) < 1e-6
+
+        sec26_csv_dir = test_dir / "sec26_strict_csv"
+        create_mock_tree_las(sec26_csv_dir / "t" / "t_0001.las")
+        pd.DataFrame([{
+            "FileName": "t_0001.las",
+            "LifeForm": "Дерево",
+            "Species": "Берёза",
+            "Diam_cm": 15,
+            "Height_m": "5,5",
+            "Crown_Area_m2": 6,
+            "Status": "Хорошее",
+            "X": 100,
+            "Y": 200,
+        }]).to_csv(sec26_csv_dir / "sec26_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        dm_strict = ProjectDataManager(sec26_csv_dir)
+        assert pd.api.types.is_float_dtype(dm_strict.df["Diam_cm"].dtype)
+        assert abs(float(dm_strict.df.iloc[0]["Height_m"]) - 5.5) < 1e-6
+        print("[Pass] 26.B pandas 3.1 int64/comma-decimal edits and loads work cleanly without TypeError.")
+
+        # 26.C: Safe portable ZIP update preserves user folders/files and handles brackets in path
+        safe_root = test_dir / "e2e_safe [portable]"
+        safe_app = safe_root / "Vision [2.3.1]"
+        (safe_app / "_internal").mkdir(parents=True, exist_ok=True)
+        (safe_app / "Project").mkdir(parents=True, exist_ok=True)
+        (safe_app / "Vision.exe").write_text("OLD_EXE", encoding="utf-8")
+        (safe_app / "_internal" / "old_lib.dll").write_text("old", encoding="utf-8")
+        (safe_app / "dropdown_choices.json").write_text("USER_CUSTOM", encoding="utf-8")
+        (safe_app / "Project" / "tree.las").write_text("USER_LAS_DATA", encoding="utf-8")
+        (safe_app / "my_notes.txt").write_text("KEEP_ME", encoding="utf-8")
+
+        safe_zip = safe_root / "Vision_2.3.4_win64.zip"
+        with zipfile.ZipFile(safe_zip, "w") as zf:
+            zf.writestr("Vision/Vision.exe", "NEW_EXE")
+            zf.writestr("Vision/_internal/new_lib.dll", "new")
+            zf.writestr("Vision/dropdown_choices.json", "DEFAULT")
+
+        assert upd_mod.launch_portable_zip_update(
+            safe_zip, app_dir=safe_app, exe_path=safe_app / "Vision.exe", current_pid=999999, relaunch=False
+        ) is True
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if (safe_app / "Vision.exe").read_text(encoding="utf-8") == "NEW_EXE" and not safe_zip.exists():
+                break
+            time.sleep(0.25)
+        assert (safe_app / "Vision.exe").read_text(encoding="utf-8") == "NEW_EXE"
+        assert (safe_app / "_internal" / "new_lib.dll").exists()
+        assert not (safe_app / "_internal" / "old_lib.dll").exists()
+        assert (safe_app / "dropdown_choices.json").read_text(encoding="utf-8") == "USER_CUSTOM"
+        assert (safe_app / "Project" / "tree.las").read_text(encoding="utf-8") == "USER_LAS_DATA"
+        assert (safe_app / "my_notes.txt").read_text(encoding="utf-8") == "KEEP_ME"
+        print("[Pass] 26.C Safe portable update preserves user folders/notes and works with [brackets] in path.")
+
+        # 26.D: Atomic save_changes (GPKG failure & locked XLSX) + orphan backup + safe rollback
+        import geopandas as gpd_mod
+        from shapely.geometry import Point as ShpPoint
+        sec26_proj = test_dir / "sec26_atomic_proj"
+        create_mock_tree_las(sec26_proj / "t" / "t_0001.las")
+        create_mock_tree_las(sec26_proj / "t" / "t_0002.las")
+        sec26_df = pd.DataFrame([
+            {
+                "FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Берёза",
+                "Diam_cm": 18.0, "Height_m": 12.0, "Crown_Area_m2": 5.0,
+                "Status": "Хорошее", "Comment": "", "X": 412300.0, "Y": 6123450.0, "Lat": 55.7, "Lon": 37.6,
+            },
+            {
+                "FileName": "t_0002.las", "LifeForm": "Дерево", "Species": "Сосна",
+                "Diam_cm": 22.0, "Height_m": 14.0, "Crown_Area_m2": 6.0,
+                "Status": "Хорошее", "Comment": "", "X": 412310.0, "Y": 6123460.0, "Lat": 55.71, "Lon": 37.61,
+            },
+        ])
+        sec26_df.to_csv(sec26_proj / "sec26_atomic_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        gpd_mod.GeoDataFrame(
+            sec26_df, geometry=[ShpPoint(37.6, 55.7), ShpPoint(37.61, 55.71)], crs="EPSG:4326"
+        ).to_file(sec26_proj / "sec26_atomic_Tree_WGS.gpkg", driver="GPKG", layer="Tree")
+        dm_atom = ProjectDataManager(sec26_proj)
+        dm_atom.save_changes(dm_atom.df.copy())
+        assert dm_atom.gpkg_path is not None and dm_atom.gpkg_path.exists()
+        orig_gpkg_bytes = dm_atom.gpkg_path.read_bytes()
+        orig_csv_text = dm_atom.csv_path.read_text(encoding="utf-8-sig")
+
+        # 1) Simulate GPKG write failure -> existing GPKG & CSV must remain intact and save_changes returns False
+        orig_to_file = gpd_mod.GeoDataFrame.to_file
+        try:
+            def _fail_to_file(*a, **kw):
+                raise RuntimeError("Simulated disk full in GPKG")
+            gpd_mod.GeoDataFrame.to_file = _fail_to_file
+            df_mod = dm_atom.df.copy()
+            df_mod.at[df_mod.index[0], "Comment"] = "SHOULD_NOT_COMMIT"
+            ok_gpkg, msg_gpkg = dm_atom.save_changes(df_mod)
+            assert ok_gpkg is False, f"GPKG failure must fail atomic save_changes, got {msg_gpkg}"
+            assert dm_atom.gpkg_path.exists() and dm_atom.gpkg_path.read_bytes() == orig_gpkg_bytes
+            assert dm_atom.csv_path.read_text(encoding="utf-8-sig") == orig_csv_text
+            assert not list(sec26_proj.glob("*.tmp_*"))
+        finally:
+            gpd_mod.GeoDataFrame.to_file = orig_to_file
+
+        # 2) Simulate locked XLSX -> BOTH save_changes and renumber_all_objects must abort before modifying CSV or .las files
+        orig_chk_w = dm_atom._check_paths_writable
+        try:
+            dm_atom._check_paths_writable = lambda _paths: "Файл 'locked.xlsx' заблокирован другой программой."
+            ok_lock_s, msg_lock_s = dm_atom.save_changes(dm_atom.df.copy())
+            assert ok_lock_s is False and "заблокирован" in msg_lock_s
+            ok_lock_r, msg_lock_r = dm_atom.renumber_all_objects()
+            assert ok_lock_r is False and "заблокирован" in msg_lock_r
+            assert (sec26_proj / "t" / "t_0001.las").exists()
+        finally:
+            dm_atom._check_paths_writable = orig_chk_w
+
+        # 3) Untracked orphan file at renumber destination must be moved to _orphans_backup_* instead of deleted
+        orphan_slot = sec26_proj / "b" / "b_0001.las"
+        orphan_slot.parent.mkdir(parents=True, exist_ok=True)
+        orphan_slot.write_text("UNTRACKED_ORPHAN", encoding="utf-8")
+        # Row 0 (t_0001) -> change class to 'b' (there are no existing 'b' rows, so it takes b_0001.las)
+        ok_orph, msg_orph = dm_atom.change_object_class(0, "b")
+        assert ok_orph is True, f"change_object_class should succeed while backing up orphan: {msg_orph}"
+        orphan_baks = list(sec26_proj.glob("_orphans_backup_*/b/b_0001.las"))
+        assert len(orphan_baks) == 1 and orphan_baks[0].read_text(encoding="utf-8") == "UNTRACKED_ORPHAN"
+
+        # 4) Failed rollback preserves _tmp_ren_* directory when files remain stuck inside it
+        import attribute_model as am_mod
+        orig_move = am_mod.shutil.move
+        move_calls = {"n": 0}
+        try:
+            def _failing_move(src, dst):
+                move_calls["n"] += 1
+                s_str = str(src)
+                # Fail Phase 2 first move, and also fail moving staged files back from _tmp_ren_
+                if "_tmp_ren_" in s_str:
+                    raise PermissionError("Simulated lock during phase 2 and rollback")
+                return orig_move(src, dst)
+            am_mod.shutil.move = _failing_move
+            ok_rb, msg_rb = dm_atom.renumber_all_objects()
+            assert ok_rb is False and "_tmp_ren_" in msg_rb, f"Expected _tmp_ren_ preservation notice, got: {msg_rb}"
+            preserved_tmp = list(sec26_proj.glob("_tmp_ren_*"))
+            assert len(preserved_tmp) == 1 and any(preserved_tmp[0].rglob("*")), "Non-empty _tmp_ren_ must NOT be deleted on failed rollback!"
+        finally:
+            am_mod.shutil.move = orig_move
+        print("[Pass] 26.D Atomic save_changes, lock pre-check, orphan preservation, and safe rollback verified.")
+
+        # 26.E: 3D Eraser performance fixes (auto_update=False, float32 cache, throttled drag, 200k cloud)
+        pcv_perf = win.point_cloud_view
+        perf_las = test_dir / "sec26_200k.las"
+        hdr_200k = laspy.LasHeader(point_format=3, version="1.2")
+        hdr_200k.offsets = [0.0, 0.0, 0.0]
+        hdr_200k.scales = [0.001, 0.001, 0.001]
+        n_200k = 200_000
+        las_200k = laspy.LasData(hdr_200k)
+        las_200k.x = np.linspace(-1.0, 1.0, n_200k)
+        las_200k.y = np.zeros(n_200k)
+        las_200k.z = np.linspace(0.0, 10.0, n_200k)
+        las_200k.write(str(perf_las))
+
+        pcv_perf.load_las(perf_las)
+        app.processEvents()
+        assert getattr(pcv_perf, "_orig_points_f32", None) is not None and pcv_perf._orig_points_f32.dtype == np.float32
+        assert pcv_perf._orig_points_f32.shape == (n_200k, 3)
+
+        pcv_perf.btn_eraser.setChecked(True)
+        pcv_perf.combo_slice_mode.setCurrentIndex(0)
+        pcv_perf.eraser_radius = 0.50
+        coord_p = pv._vtk.vtkCoordinate()
+        coord_p.SetCoordinateSystemToWorld()
+        coord_p.SetValue(float(pcv_perf.raw_points[0][0]), float(pcv_perf.raw_points[0][1]), float(pcv_perf.raw_points[0][2]))
+        disp_p = coord_p.GetComputedDisplayValue(pcv_perf.plotter.renderer)
+
+        pcv_perf._is_erasing = True
+        pcv_perf._current_stroke_indices = []
+        pcv_perf._erase_at_display_pos(disp_p[0], disp_p[1], render=False, sync_mesh=False)
+        assert len(pcv_perf._current_stroke_indices) > 0
+        assert pcv_perf._eraser_dirty_render is True
+        # Deferred mesh rebuild has NOT copied raw_points yet until finalize
+        assert len(pcv_perf.raw_points) == n_200k
+        pcv_perf._finalize_active_eraser_stroke()
+        assert pcv_perf._eraser_dirty_render is False
+        assert len(pcv_perf.raw_points) == n_200k - int(np.sum(~pcv_perf.active_mask))
+        assert len(pcv_perf.raw_points) < n_200k
+        pcv_perf.cancel_unsaved_eraser_edits()
+        pcv_perf.btn_eraser.setChecked(False)
+        print("[Pass] 26.E 3D eraser float32 cache, throttled drag flush, and 200k cloud handling verified.")
 
         if win.table_model:
             win.table_model.is_dirty = False

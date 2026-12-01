@@ -9,6 +9,7 @@
 
 import os
 import math
+import time
 import shutil
 from pathlib import Path
 from typing import Optional, Tuple, List
@@ -75,6 +76,7 @@ class PointCloudViewer(QtWidgets.QWidget):
 
         # Состояние и инструменты Ластика (Eraser)
         self._orig_points: Optional[np.ndarray] = None
+        self._orig_points_f32: Optional[np.ndarray] = None
         self._orig_height: Optional[np.ndarray] = None
         self._orig_intensity: Optional[np.ndarray] = None
         self._orig_rgb: Optional[np.ndarray] = None
@@ -89,6 +91,10 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.eraser_undo_stack: List[np.ndarray] = []
         self.eraser_redo_stack: List[np.ndarray] = []
         self._brush_mesh: Optional[pv.PolyData] = None
+        self._last_eraser_sync_ts: float = 0.0
+        self._last_brush_render_ts: float = 0.0
+        self._last_brush_disp: Optional[Tuple[int, int]] = None
+        self._eraser_dirty_render: bool = False
 
         self._init_ui()
 
@@ -445,7 +451,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         # -----------------------------------------------------------------
         # PyVista QtInteractor (3D сцена)
         # -----------------------------------------------------------------
-        self.plotter = QtInteractor(self)
+        self.plotter = QtInteractor(self, auto_update=False)
         self.plotter.set_background("#131418")
         self.plotter.setStyleSheet("background-color: #131418; border: none;")
         self.plotter.show_axes()
@@ -588,6 +594,7 @@ class PointCloudViewer(QtWidgets.QWidget):
 
         # Сброс ластика
         self._orig_points = None
+        self._orig_points_f32 = None
         self._orig_height = None
         self._orig_intensity = None
         self._orig_rgb = None
@@ -595,6 +602,8 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.active_mask = None
         self._saved_mask = None
         self._is_erasing = False
+        self._eraser_dirty_render = False
+        self._last_brush_disp = None
         self._current_stroke_indices = []
         self.eraser_undo_stack.clear()
         self.eraser_redo_stack.clear()
@@ -670,6 +679,11 @@ class PointCloudViewer(QtWidgets.QWidget):
 
             # Сохраняем эталонные данные для ластика
             self._orig_points = self.raw_points.copy()
+            self._orig_points_f32 = (
+                self._orig_points
+                if self._orig_points.dtype == np.float32
+                else self._orig_points.astype(np.float32)
+            )
             self._orig_height = self.raw_height.copy()
             self._orig_intensity = self.raw_intensity.copy() if self.raw_intensity is not None else None
             self._orig_rgb = self.raw_rgb.copy() if self.raw_rgb is not None else None
@@ -844,6 +858,7 @@ class PointCloudViewer(QtWidgets.QWidget):
             color = "#48cae4"
             cmap = None
 
+        use_spheres = (not getattr(self, "_is_erasing", False)) and (mesh.n_points <= 150_000)
         self.plotter.add_mesh(
             mesh,
             scalars=scalars,
@@ -851,7 +866,7 @@ class PointCloudViewer(QtWidgets.QWidget):
             color=color,
             cmap=cmap,
             point_size=self.point_size,
-            render_points_as_spheres=True,
+            render_points_as_spheres=use_spheres,
             show_scalar_bar=False,
             name="point_cloud",
             render=False,
@@ -1360,11 +1375,15 @@ class PointCloudViewer(QtWidgets.QWidget):
                     if event.button() == QtCore.Qt.MouseButton.LeftButton:
                         self._is_erasing = True
                         self._current_stroke_indices = []
+                        self._eraser_dirty_render = False
+                        self._last_eraser_sync_ts = time.monotonic()
+                        self._last_brush_render_ts = self._last_eraser_sync_ts
                         pos = event.position() if hasattr(event, "position") else event.pos()
                         scale = self.plotter.devicePixelRatioF() if hasattr(self.plotter, "devicePixelRatioF") else 1.0
                         disp_x = int(round(pos.x() * scale))
                         disp_y = int(round((self.plotter.height() - pos.y() - 1) * scale))
-                        self._erase_at_display_pos(disp_x, disp_y, render=False)
+                        self._last_brush_disp = (disp_x, disp_y)
+                        self._erase_at_display_pos(disp_x, disp_y, render=False, sync_mesh=True)
                         self._update_brush_indicator(disp_x, disp_y, render=True)
                         return True
 
@@ -1373,15 +1392,35 @@ class PointCloudViewer(QtWidgets.QWidget):
                     scale = self.plotter.devicePixelRatioF() if hasattr(self.plotter, "devicePixelRatioF") else 1.0
                     disp_x = int(round(pos.x() * scale))
                     disp_y = int(round((self.plotter.height() - pos.y() - 1) * scale))
+                    now = time.monotonic()
                     if self._is_erasing:
                         if not (event.buttons() & QtCore.Qt.MouseButton.LeftButton):
                             self._finalize_active_eraser_stroke()
                             self._update_brush_indicator(disp_x, disp_y, render=True)
                             return True
-                        self._erase_at_display_pos(disp_x, disp_y, render=False, update_grid=False)
-                    self._update_brush_indicator(disp_x, disp_y, render=True)
-                    if self._is_erasing:
+                        should_sync = (now - getattr(self, "_last_eraser_sync_ts", 0.0)) >= 0.045
+                        self._erase_at_display_pos(
+                            disp_x, disp_y, render=False, update_grid=False, sync_mesh=should_sync
+                        )
+                        if should_sync:
+                            self._last_eraser_sync_ts = now
+                            self._last_brush_render_ts = now
+                            self._last_brush_disp = (disp_x, disp_y)
+                            self._update_brush_indicator(disp_x, disp_y, render=True)
+                        elif (now - getattr(self, "_last_brush_render_ts", 0.0)) >= 0.030:
+                            self._last_brush_render_ts = now
+                            self._last_brush_disp = (disp_x, disp_y)
+                            self._update_brush_indicator(disp_x, disp_y, render=True)
                         return True
+                    last_disp = getattr(self, "_last_brush_disp", None)
+                    if (
+                        last_disp is None
+                        or abs(disp_x - last_disp[0]) >= 2
+                        or abs(disp_y - last_disp[1]) >= 2
+                    ) and (now - getattr(self, "_last_brush_render_ts", 0.0)) >= 0.030:
+                        self._last_brush_disp = (disp_x, disp_y)
+                        self._last_brush_render_ts = now
+                        self._update_brush_indicator(disp_x, disp_y, render=True)
 
                 elif etype == QtCore.QEvent.Type.MouseButtonRelease:
                     if event.button() == QtCore.Qt.MouseButton.LeftButton and self._is_erasing:
@@ -1393,6 +1432,7 @@ class PointCloudViewer(QtWidgets.QWidget):
                         return True
 
                 elif etype == QtCore.QEvent.Type.Leave:
+                    self._last_brush_disp = None
                     self.plotter.remove_actor("eraser_brush")
                     self._brush_mesh = None
                     self.plotter.render()
@@ -1851,18 +1891,26 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.btn_save_las.setVisible(bool(show_secondary))
 
     def _finalize_active_eraser_stroke(self):
-        """Завершает текущий мазок ластика и фиксирует его в стеке отмены."""
+        """Завершает текущий мазок ластика, фиксирует его в стеке отмены и синхронизирует 3D сцену."""
         if self._is_erasing:
             self._is_erasing = False
+            needs_flush = bool(getattr(self, "_eraser_dirty_render", False) or self._current_stroke_indices)
             if self._current_stroke_indices:
                 self.eraser_undo_stack.append(np.array(self._current_stroke_indices, dtype=np.int64))
                 self._current_stroke_indices = []
                 self.eraser_redo_stack.clear()
-                self.btn_eraser_undo.setEnabled(True)
-                if hasattr(self, "btn_eraser_redo"):
-                    self.btn_eraser_redo.setEnabled(False)
-                self.btn_eraser_reset.setEnabled(True)
-                self.btn_save_las.setEnabled(self._is_cloud_modified())
+            if needs_flush:
+                self.plotter.remove_actor("fitted_circle")
+                self.plotter.remove_actor("circle_center")
+                self.plotter.remove_actor("circle_diam_line")
+                self._sync_active_points_and_render(render=False, update_grid=False)
+                self._eraser_dirty_render = False
+            self.btn_eraser_undo.setEnabled(bool(self.eraser_undo_stack))
+            if hasattr(self, "btn_eraser_redo"):
+                self.btn_eraser_redo.setEnabled(bool(self.eraser_redo_stack))
+            self.btn_eraser_reset.setEnabled(self._is_cloud_modified() or self.has_backup_las())
+            self.btn_save_las.setEnabled(self._is_cloud_modified())
+            self._update_eraser_ui_visibility()
             if getattr(self, "grid_enabled", False):
                 self._update_grid(render=False)
 
@@ -1910,7 +1958,14 @@ class PointCloudViewer(QtWidgets.QWidget):
     def _on_eraser_through_toggled(self, checked: bool):
         self.eraser_through = checked
 
-    def _erase_at_display_pos(self, disp_x: int, disp_y: int, render: bool = True, update_grid: bool = True):
+    def _erase_at_display_pos(
+        self,
+        disp_x: int,
+        disp_y: int,
+        render: bool = True,
+        update_grid: bool = True,
+        sync_mesh: bool = True,
+    ):
         """Удаляет точки под курсором ластика на текущей позиции экрана."""
         if self._orig_points is None or self.active_mask is None or self.raw_points is None or len(self.raw_points) == 0:
             return
@@ -1919,7 +1974,11 @@ class PointCloudViewer(QtWidgets.QWidget):
         if len(active_indices) == 0:
             return
 
-        pts = self._orig_points[active_indices]
+        base_f32 = getattr(self, "_orig_points_f32", None)
+        if base_f32 is not None and len(base_f32) == len(self._orig_points):
+            pts = base_f32[active_indices]
+        else:
+            pts = self._orig_points[active_indices]
         erased_local_indices = None
 
         if self.slice_mode != "none":
@@ -1997,14 +2056,18 @@ class PointCloudViewer(QtWidgets.QWidget):
             global_indices = active_indices[erased_local_indices]
             self.active_mask[global_indices] = False
             self._current_stroke_indices.extend(global_indices.tolist())
-            self.plotter.remove_actor("fitted_circle")
-            self.plotter.remove_actor("circle_center")
-            self.plotter.remove_actor("circle_diam_line")
-            self._sync_active_points_and_render(render=render, update_grid=update_grid)
-            self.btn_eraser_undo.setEnabled(True)
-            self.btn_eraser_reset.setEnabled(True)
-            self.btn_save_las.setEnabled(self._is_cloud_modified())
-            self._update_eraser_ui_visibility()
+            if sync_mesh:
+                self.plotter.remove_actor("fitted_circle")
+                self.plotter.remove_actor("circle_center")
+                self.plotter.remove_actor("circle_diam_line")
+                self._sync_active_points_and_render(render=render, update_grid=update_grid)
+                self._eraser_dirty_render = False
+                self.btn_eraser_undo.setEnabled(True)
+                self.btn_eraser_reset.setEnabled(True)
+                self.btn_save_las.setEnabled(self._is_cloud_modified())
+                self._update_eraser_ui_visibility()
+            else:
+                self._eraser_dirty_render = True
 
     def _update_brush_indicator(self, disp_x: int, disp_y: int, render: bool = True):
         """Отображает визуальный контур кисти ластика под курсором."""

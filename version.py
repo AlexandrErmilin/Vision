@@ -9,7 +9,7 @@ from pathlib import Path
 
 APP_NAME = "Vision"
 APP_DISPLAY_NAME = "Просмотрщик и редактор проектов деревьев (Vision)"
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.4"
 
 GITHUB_OWNER = "AlexandrErmilin"
 GITHUB_REPO = "Vision"

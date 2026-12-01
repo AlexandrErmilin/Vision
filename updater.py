@@ -278,12 +278,12 @@ $pidToWait = {int(current_pid)}
 
 try {{
     $logDir = Split-Path -Parent $logFile
-    if (-not (Test-Path $logDir)) {{ New-Item -ItemType Directory -Path $logDir -Force | Out-Null }}
+    if (-not (Test-Path -LiteralPath $logDir)) {{ New-Item -ItemType Directory -Path $logDir -Force | Out-Null }}
 }} catch {{}}
 
 function Write-UpdateLog([string]$msg) {{
     try {{
-        Add-Content -Path $logFile -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] " + $msg) -Encoding UTF8
+        Add-Content -LiteralPath $logFile -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] " + $msg) -Encoding UTF8
     }} catch {{}}
 }}
 
@@ -296,7 +296,7 @@ for ($i = 0; $i -lt 240; $i++) {{
 }}
 Start-Sleep -Milliseconds 350
 
-if (Test-Path $exe) {{
+if (Test-Path -LiteralPath $exe) {{
     for ($k = 0; $k -lt 60; $k++) {{
         try {{
             $fs = [System.IO.File]::Open($exe, 'Open', 'ReadWrite', 'None')
@@ -308,31 +308,57 @@ if (Test-Path $exe) {{
     }}
 }}
 
-$userJson = Join-Path $dst 'dropdown_choices.json'
-$savedJson = $null
-if (Test-Path $userJson) {{
-    $savedJson = Join-Path $workDir 'dropdown_choices.user.json'
-    Copy-Item -Path $userJson -Destination $savedJson -Force -ErrorAction SilentlyContinue
+$rc = 0
+$internalSrc = Join-Path $src '_internal'
+$internalDst = Join-Path $dst '_internal'
+if (Test-Path -LiteralPath $internalSrc) {{
+    if (-not (Test-Path -LiteralPath $internalDst)) {{
+        New-Item -ItemType Directory -Path $internalDst -Force | Out-Null
+    }}
+    & robocopy $internalSrc $internalDst /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+    $rc = $LASTEXITCODE
+    Write-UpdateLog "robocopy _internal exit code: $rc"
 }}
 
-& robocopy $src $dst /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS | Out-Null
-$rc = $LASTEXITCODE
-Write-UpdateLog "robocopy exit code: $rc"
-
+$copyOk = $true
 if ($rc -lt 8) {{
-    if ($savedJson -and (Test-Path $savedJson)) {{
-        Copy-Item -Path $savedJson -Destination $userJson -Force -ErrorAction SilentlyContinue
-        Remove-Item -Path $savedJson -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $src -Force | Where-Object {{ $_.Name -ne '_internal' }} | ForEach-Object {{
+        if ($_.Name -eq 'dropdown_choices.json') {{
+            $existingJson = Join-Path $dst 'dropdown_choices.json'
+            if (Test-Path -LiteralPath $existingJson) {{ return }}
+        }}
+        $targetItem = Join-Path $dst $_.Name
+        $itemCopied = $false
+        for ($attempt = 0; $attempt -lt 12; $attempt++) {{
+            try {{
+                if ($_.PSIsContainer) {{
+                    Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force -ErrorAction Stop
+                }} else {{
+                    Copy-Item -LiteralPath $_.FullName -Destination $targetItem -Force -ErrorAction Stop
+                }}
+                $itemCopied = $true
+                break
+            }} catch {{
+                Start-Sleep -Milliseconds 250
+            }}
+        }}
+        if (-not $itemCopied) {{
+            $copyOk = $false
+            Write-UpdateLog ("Failed to copy item: " + $_.FullName)
+        }}
     }}
-    if ($shouldRelaunch -and (Test-Path $exe)) {{
+}}
+
+if (($rc -lt 8) -and $copyOk) {{
+    if ($shouldRelaunch -and (Test-Path -LiteralPath $exe)) {{
         Write-UpdateLog "Relaunching $exe"
         Start-Process -FilePath $exe -WorkingDirectory $dst
     }}
-    Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $zipFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
     Write-UpdateLog "Update completed successfully"
 }} else {{
-    Write-UpdateLog "Update failed with robocopy exit code $rc"
+    Write-UpdateLog "Update failed rc=$rc copyOk=$copyOk"
 }}
 """
     ps_script.write_text(script_body, encoding="utf-8-sig")

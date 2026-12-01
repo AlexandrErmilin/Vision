@@ -2145,6 +2145,10 @@ class VisionMainWindow(QtWidgets.QMainWindow):
 
             ok, msg = self.project_manager.change_object_class(curr_row, new_class)
             if not ok:
+                if msg.startswith("Файлы перемещены") and self.table_model:
+                    self.table_model.reload_dataframe(self.project_manager.df)
+                    self.table_model.is_dirty = True
+                    self.setWindowTitle(self.windowTitle().replace(" *", "") + " *")
                 self._restore_row_view_after_cancel(curr_row)
                 QtWidgets.QMessageBox.critical(self, "Ошибка смены класса", msg)
                 return
@@ -2220,6 +2224,10 @@ class VisionMainWindow(QtWidgets.QMainWindow):
 
             ok, msg = self.project_manager.renumber_all_objects()
             if not ok:
+                if msg.startswith("Файлы перемещены") and self.table_model:
+                    self.table_model.reload_dataframe(self.project_manager.df)
+                    self.table_model.is_dirty = True
+                    self.setWindowTitle(self.windowTitle().replace(" *", "") + " *")
                 self._restore_row_view_after_cancel(curr_row)
                 QtWidgets.QMessageBox.critical(self, "Ошибка перенумерации", msg)
                 return
@@ -2563,12 +2571,21 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             settings = QtCore.QSettings("VisionApp", "Vision")
             settings.setValue("auto_check_updates", self.auto_check_updates_enabled)
 
+    def _clear_update_worker(self, worker):
+        if getattr(self, "_update_worker", None) is worker:
+            self._update_worker = None
+
     def check_for_updates(self, manual: bool = False):
         """Запускает фоновую проверку обновлений на сервере выпусков GitHub."""
-        if self._update_worker is not None and self._update_worker.isRunning():
-            if manual:
-                self.statusBar().showMessage("Проверка обновлений уже выполняется...", 3000)
-            return
+        worker_curr = getattr(self, "_update_worker", None)
+        if worker_curr is not None:
+            try:
+                if worker_curr.isRunning():
+                    if manual:
+                        self.statusBar().showMessage("Проверка обновлений уже выполняется...", 3000)
+                    return
+            except RuntimeError:
+                self._update_worker = None
 
         if manual:
             self.statusBar().showMessage("Проверка наличия обновлений...", 4000)
@@ -2577,6 +2594,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         worker.update_available.connect(lambda info, m=manual: self._on_update_available(info, m))
         worker.up_to_date.connect(lambda ver, m=manual: self._on_up_to_date(ver, m))
         worker.check_failed.connect(lambda msg, m=manual: self._on_update_check_failed(msg, m))
+        worker.finished.connect(lambda w=worker: self._clear_update_worker(w))
         worker.finished.connect(worker.deleteLater)
         self._update_worker = worker
         worker.start()
@@ -2731,8 +2749,9 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             try:
                 if self._update_worker.isRunning():
                     self._update_worker.wait(1500)
-            except Exception:
+            except (RuntimeError, Exception):
                 pass
+            self._update_worker = None
 
         if getattr(self, "point_cloud_view", None) and hasattr(self.point_cloud_view, "plotter"):
             try:
