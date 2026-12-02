@@ -116,11 +116,6 @@ class PointCloudViewer(QtWidgets.QWidget):
         layout_top.setSpacing(6)
         layout_top.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
 
-        self.lbl_top_title = QtWidgets.QLabel("Облако точек")
-        self.lbl_top_title.setStyleSheet("font-weight: bold; color: #edf2f4; font-size: 11px;")
-        self.lbl_top_title.setVisible(False)
-        layout_top.addWidget(self.lbl_top_title)
-
         # Селектор цвета
         layout_top.addWidget(QtWidgets.QLabel("Цвет:"))
         self.combo_color = QtWidgets.QComboBox()
@@ -130,16 +125,8 @@ class PointCloudViewer(QtWidgets.QWidget):
 
         # Размер точек
         layout_top.addWidget(QtWidgets.QLabel("Точки:"))
-        self.slider_point_size = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.slider_point_size.setRange(1, 25)
         scale = self.devicePixelRatioF() if hasattr(self, "devicePixelRatioF") else 1.0
         self.point_size = int(max(2, min(15, round(3.5 * scale))))
-        self.slider_point_size.setValue(self.point_size)
-        self.slider_point_size.setMinimumWidth(50)
-        self.slider_point_size.setMaximumWidth(80)
-        self.slider_point_size.setToolTip("Размер точек на экране (клавиши [ и ])")
-        self.slider_point_size.valueChanged.connect(self.set_point_size)
-        layout_top.addWidget(self.slider_point_size)
 
         self.spin_point_size = QtWidgets.QSpinBox()
         self.spin_point_size.setRange(1, 25)
@@ -147,7 +134,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.spin_point_size.setSuffix(" пикс.")
         self.spin_point_size.setMinimumWidth(84)
         self.spin_point_size.setMaximumWidth(100)
-        self.spin_point_size.setToolTip("Точный размер точек в пикселях")
+        self.spin_point_size.setToolTip("Точный размер точек в пикселях (клавиши [ и ])")
         self.spin_point_size.valueChanged.connect(self.set_point_size)
         layout_top.addWidget(self.spin_point_size)
 
@@ -182,7 +169,9 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.chk_grid.toggled.connect(self._on_grid_toggled)
         layout_top.addWidget(self.chk_grid)
 
-        layout_top.addWidget(QtWidgets.QLabel("Сечение:"))
+        self.lbl_grid_step = QtWidgets.QLabel("Сечение:")
+        self.lbl_grid_step.setVisible(False)
+        layout_top.addWidget(self.lbl_grid_step)
         self.combo_grid_step = QtWidgets.QComboBox()
         self.combo_grid_step.addItem("5 см", 0.05)
         self.combo_grid_step.addItem("10 см", 0.10)
@@ -192,6 +181,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.combo_grid_step.setCurrentIndex(1)  # 10 см по умолчанию
         self.combo_grid_step.setToolTip("Шаг делений координатной подложки")
         self.combo_grid_step.currentIndexChanged.connect(self._on_grid_step_changed)
+        self.combo_grid_step.setVisible(False)
         layout_top.addWidget(self.combo_grid_step)
 
         layout_top.addStretch()
@@ -374,20 +364,20 @@ class PointCloudViewer(QtWidgets.QWidget):
         layout_eraser.setSpacing(6)
         layout_eraser.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
 
-        self.btn_eraser_undo = QtWidgets.QPushButton("Отменить (Ctrl+Z)")
+        self.btn_eraser_undo = QtWidgets.QPushButton("Отменить")
         self.btn_eraser_undo.setToolTip("Откатить последнее стирание точек ластиком (Ctrl+Z)")
         self.btn_eraser_undo.setEnabled(False)
         self.btn_eraser_undo.clicked.connect(self.undo_eraser)
         layout_eraser.addWidget(self.btn_eraser_undo)
 
-        self.btn_eraser_redo = QtWidgets.QPushButton("Повторить (Ctrl+Y)")
+        self.btn_eraser_redo = QtWidgets.QPushButton("Повторить")
         self.btn_eraser_redo.setToolTip("Повторить отменённое стирание точек ластиком (Ctrl+Y / Ctrl+Shift+Z)")
         self.btn_eraser_redo.setEnabled(False)
         self.btn_eraser_redo.clicked.connect(self.redo_eraser)
         layout_eraser.addWidget(self.btn_eraser_redo)
 
-        self.btn_eraser_reset = QtWidgets.QPushButton("Восстановить")
-        self.btn_eraser_reset.setToolTip("Сбросить все удаления ластиком и вернуть исходное облако")
+        self.btn_eraser_reset = QtWidgets.QPushButton("Сбросить правки")
+        self.btn_eraser_reset.setToolTip("Отменить все текущие удаления ластиком (до сохранения на диск)")
         self.btn_eraser_reset.setEnabled(False)
         self.btn_eraser_reset.clicked.connect(self.reset_erased_points)
         layout_eraser.addWidget(self.btn_eraser_reset)
@@ -412,15 +402,6 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.lbl_eraser_radius = QtWidgets.QLabel("Кисть:")
         layout_eraser.addWidget(self.lbl_eraser_radius)
 
-        self.slider_eraser_radius = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.slider_eraser_radius.setRange(2, 200)  # 2 см - 200 см
-        self.slider_eraser_radius.setValue(int(round(self.eraser_radius * 100)))
-        self.slider_eraser_radius.setMinimumWidth(50)
-        self.slider_eraser_radius.setMaximumWidth(80)
-        self.slider_eraser_radius.setToolTip("Радиус кисти ластика (горячие клавиши [ и ])")
-        self.slider_eraser_radius.valueChanged.connect(self._on_eraser_radius_slider_changed)
-        layout_eraser.addWidget(self.slider_eraser_radius)
-
         self.spin_eraser_radius = QtWidgets.QDoubleSpinBox()
         self.spin_eraser_radius.setRange(0.02, 2.00)
         self.spin_eraser_radius.setValue(self.eraser_radius)
@@ -429,7 +410,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.spin_eraser_radius.setSuffix(" м")
         self.spin_eraser_radius.setMinimumWidth(80)
         self.spin_eraser_radius.setMaximumWidth(100)
-        self.spin_eraser_radius.setToolTip("Точный радиус кисти ластика в метрах")
+        self.spin_eraser_radius.setToolTip("Точный радиус кисти ластика в метрах (клавиши [ и ])")
         self.spin_eraser_radius.valueChanged.connect(self._on_eraser_radius_spin_changed)
         layout_eraser.addWidget(self.spin_eraser_radius)
 
@@ -525,7 +506,6 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.bar_slice.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
             if hasattr(self, "bar_eraser"):
                 self.bar_eraser.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
-            self.lbl_top_title.setStyleSheet("font-weight: bold; color: #edf2f4; font-size: 11px;")
             self.lbl_info.setStyleSheet("color: #8d99ae; font-size: 10px;")
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #ffd166; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #3d405b; color: #fff; font-weight: bold; padding: 2px 6px;")
@@ -544,7 +524,6 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.bar_slice.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
             if hasattr(self, "bar_eraser"):
                 self.bar_eraser.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
-            self.lbl_top_title.setStyleSheet("font-weight: bold; color: #212529; font-size: 11px;")
             self.lbl_info.setStyleSheet("color: #495057; font-size: 10px;")
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #d48b00; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #ced4da; color: #212529; font-weight: bold; padding: 2px 6px;")
@@ -716,7 +695,7 @@ class PointCloudViewer(QtWidgets.QWidget):
             if hasattr(self, "btn_eraser_redo"):
                 self.btn_eraser_redo.setEnabled(False)
             has_bak = self.has_backup_las()
-            self.btn_eraser_reset.setEnabled(has_bak)
+            self.btn_eraser_reset.setEnabled(False)
             if hasattr(self, "btn_eraser_restore_bak"):
                 self.btn_eraser_restore_bak.setEnabled(has_bak)
             self.btn_save_las.setEnabled(False)
@@ -1806,7 +1785,11 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.view_isometric()
 
     def _on_grid_toggled(self, checked: bool):
-        self.grid_enabled = checked
+        self.grid_enabled = bool(checked)
+        if hasattr(self, "lbl_grid_step"):
+            self.lbl_grid_step.setVisible(self.grid_enabled)
+        if hasattr(self, "combo_grid_step"):
+            self.combo_grid_step.setVisible(self.grid_enabled)
         self._update_grid()
 
     def _on_grid_step_changed(self, idx: int):
@@ -1824,11 +1807,8 @@ class PointCloudViewer(QtWidgets.QWidget):
         val = max(1, min(25, int(size)))
         self.point_size = val
 
-        self.slider_point_size.blockSignals(True)
         self.spin_point_size.blockSignals(True)
-        self.slider_point_size.setValue(val)
         self.spin_point_size.setValue(val)
-        self.slider_point_size.blockSignals(False)
         self.spin_point_size.blockSignals(False)
 
         actor = self.plotter.actors.get("point_cloud")
@@ -1842,10 +1822,8 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.set_point_size(val)
 
     def set_floating_state(self, is_floating: bool):
-        """Обновляет надпись и иконку кнопки открепления/закрепления окна и видимость заголовка."""
+        """Обновляет надпись и иконку кнопки открепления/закрепления окна."""
         is_dark = getattr(self, "is_dark_theme", True)
-        if hasattr(self, "lbl_top_title"):
-            self.lbl_top_title.setVisible(bool(is_floating))
         if is_floating:
             self.btn_dock_toggle.setText("Закрепить")
             self.btn_dock_toggle.setIcon(get_icon("minimize-2", is_dark=is_dark, size=16))
@@ -1920,9 +1898,9 @@ class PointCloudViewer(QtWidgets.QWidget):
         if hasattr(self, "lbl_eraser_radius"):
             self.lbl_eraser_radius.setVisible(bool(is_active))
             self.spin_eraser_radius.setVisible(bool(is_active))
-            self.slider_eraser_radius.setVisible(bool(is_active))
             self.chk_eraser_through.setVisible(bool(is_active))
             self.btn_eraser_reset.setVisible(bool(show_secondary))
+            self.btn_eraser_reset.setEnabled(bool(has_erased))
             self.btn_eraser_undo.setVisible(bool(show_secondary))
             if hasattr(self, "btn_eraser_redo"):
                 self.btn_eraser_redo.setVisible(bool(show_secondary))
@@ -1949,7 +1927,8 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.btn_eraser_undo.setEnabled(bool(self.eraser_undo_stack))
             if hasattr(self, "btn_eraser_redo"):
                 self.btn_eraser_redo.setEnabled(bool(self.eraser_redo_stack))
-            self.btn_eraser_reset.setEnabled(self._is_cloud_modified() or self.has_backup_las())
+            has_erased = bool(self.active_mask is not None and not np.all(self.active_mask))
+            self.btn_eraser_reset.setEnabled(has_erased)
             self.btn_save_las.setEnabled(self._is_cloud_modified())
             self._update_eraser_ui_visibility()
             if getattr(self, "grid_enabled", False):
@@ -1984,18 +1963,8 @@ class PointCloudViewer(QtWidgets.QWidget):
                     f"{len(self.raw_points):,} тчк{erased_suffix} | В={self.tree_height:.1f} м | Ш={self.tree_width:.1f} м"
                 )
 
-    def _on_eraser_radius_slider_changed(self, val: int):
-        r = val / 100.0
-        self.eraser_radius = r
-        self.spin_eraser_radius.blockSignals(True)
-        self.spin_eraser_radius.setValue(r)
-        self.spin_eraser_radius.blockSignals(False)
-
     def _on_eraser_radius_spin_changed(self, val: float):
-        self.eraser_radius = val
-        self.slider_eraser_radius.blockSignals(True)
-        self.slider_eraser_radius.setValue(int(round(val * 100)))
-        self.slider_eraser_radius.blockSignals(False)
+        self.eraser_radius = float(val)
 
     def _on_eraser_through_toggled(self, checked: bool):
         self.eraser_through = checked
@@ -2269,7 +2238,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         if hasattr(self, "btn_eraser_redo"):
             self.btn_eraser_redo.setEnabled(False)
         n_erased = int(np.sum(~self.active_mask)) if self.active_mask is not None else 0
-        self.btn_eraser_reset.setEnabled(n_erased > 0 or self.has_backup_las())
+        self.btn_eraser_reset.setEnabled(n_erased > 0)
         self._update_eraser_ui_visibility()
 
     def discard_unsaved_changes(self):
@@ -2319,7 +2288,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         if hasattr(self, "btn_eraser_redo"):
             self.btn_eraser_redo.setEnabled(len(self.eraser_redo_stack) > 0)
         n_erased = int(np.sum(~self.active_mask))
-        self.btn_eraser_reset.setEnabled(n_erased > 0 or self.has_backup_las())
+        self.btn_eraser_reset.setEnabled(n_erased > 0)
         self.btn_save_las.setEnabled(self._is_cloud_modified())
         self._update_eraser_ui_visibility()
         sb = self._find_main_statusbar()
@@ -2356,7 +2325,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         if hasattr(self, "btn_eraser_redo"):
             self.btn_eraser_redo.setEnabled(len(self.eraser_redo_stack) > 0)
         n_erased = int(np.sum(~self.active_mask))
-        self.btn_eraser_reset.setEnabled(n_erased > 0 or self.has_backup_las())
+        self.btn_eraser_reset.setEnabled(n_erased > 0)
         self.btn_save_las.setEnabled(self._is_cloud_modified())
         self._update_eraser_ui_visibility()
         sb = self._find_main_statusbar()
@@ -2374,17 +2343,6 @@ class PointCloudViewer(QtWidgets.QWidget):
         if self.active_mask is None or self._orig_points is None:
             return
         if np.all(self.active_mask):
-            if self.has_backup_las():
-                reply = QtWidgets.QMessageBox.question(
-                    self,
-                    "Восстановление исходного облака",
-                    "Текущих несохранённых удалений нет.\n"
-                    "Восстановить исходный файл облака точек из резервной копии (.las.bak) на диске?",
-                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-                    QtWidgets.QMessageBox.StandardButton.No,
-                )
-                if reply == QtWidgets.QMessageBox.StandardButton.Yes:
-                    self.restore_from_backup_las(show_dialog=True)
             return
         erased_idx = np.where(~self.active_mask)[0]
         self.eraser_undo_stack.append(("restore", erased_idx))
@@ -2394,7 +2352,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.plotter.remove_actor("circle_center")
         self.plotter.remove_actor("circle_diam_line")
         self._sync_active_points_and_render(render=True)
-        self.btn_eraser_reset.setEnabled(self.has_backup_las())
+        self.btn_eraser_reset.setEnabled(False)
         self.btn_save_las.setEnabled(self._is_cloud_modified())
         self.btn_eraser_undo.setEnabled(True)
         if hasattr(self, "btn_eraser_redo"):
@@ -2504,3 +2462,4 @@ class PointCloudViewer(QtWidgets.QWidget):
     def closeEvent(self, event):
         self.plotter.close()
         super().closeEvent(event)
+#ну допустим будет работать, требуются тестыс

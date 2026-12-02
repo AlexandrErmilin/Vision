@@ -280,8 +280,8 @@ def run_vision_tests():
         win.point_cloud_view.set_point_size(7)
         assert win.point_cloud_view.point_size == 7
         assert win.point_cloud_view.spin_point_size.value() == 7
-        assert win.point_cloud_view.slider_point_size.value() == 7
-        print("[Pass] Point size controls (slider + spinbox) synced and updated successfully.")
+        assert not hasattr(win.point_cloud_view, "slider_point_size")
+        print("[Pass] Point size spinbox updated cleanly without duplicate slider.")
 
         # Test quick toggle class via UI action
         win.table_view.selectRow(1) # row 1: t_0002
@@ -306,7 +306,7 @@ def run_vision_tests():
         win.change_current_object_class('a')
         assert win.insp_file.text() == "a_0001.las"
         assert win.insp_class.currentData() == 'a'
-        assert win.insp_life_form.currentText() == "Антропоген"
+        assert win.table_model.get_row_dict(win._current_row_idx)['LifeForm'] == "Антропоген"
         print("[Pass] UI change_current_object_class cleanly moved object to Anthropogen (a_0001.las).")
 
         # Test photo switcher on tree 0
@@ -332,13 +332,13 @@ def run_vision_tests():
         print("[Pass] Project/object without photos displays placeholder card cleanly.")
 
         # Test Light / Dark Theme switching
-        assert hasattr(win, "btn_theme") and win.btn_theme is not None
+        assert not hasattr(win, "btn_theme")
         assert hasattr(win, "act_toggle_theme") and win.act_toggle_theme is not None
 
         # Force dark mode first to start from known state
         win.set_theme(True, save_settings=False)
         assert win.is_dark_theme is True
-        assert "Светлая тема" in win.btn_theme.text()
+        assert "Светлая тема" in win.act_toggle_theme.text()
         assert win.table_model.is_dark_theme is True
         assert win.point_cloud_view.is_dark_theme is True
         assert win.photo_view.is_dark_theme is True
@@ -346,7 +346,7 @@ def run_vision_tests():
         # Toggle to light mode
         win.toggle_theme()
         assert win.is_dark_theme is False
-        assert "Тёмная тема" in win.btn_theme.text()
+        assert "Тёмная тема" in win.act_toggle_theme.text()
         assert win.table_model.is_dark_theme is False
         assert win.point_cloud_view.is_dark_theme is False
         assert win.photo_view.is_dark_theme is False
@@ -360,11 +360,11 @@ def run_vision_tests():
         # Toggle back to dark mode
         win.toggle_theme()
         assert win.is_dark_theme is True
-        assert "Светлая тема" in win.btn_theme.text()
+        assert "Светлая тема" in win.act_toggle_theme.text()
         assert win.table_model.is_dark_theme is True
         assert win.point_cloud_view.is_dark_theme is True
         assert win.photo_view.is_dark_theme is True
-        print("[Pass] Light and Dark theme switching, button states, and widget propagation verified.")
+        print("[Pass] Light and Dark theme switching, menu states, and widget propagation verified.")
 
         # 7. Test ui_common, safe set_pixmap, load_las precision, 8/16-bit RGB, and ruler cleanup
         print("\n--- Testing ui_common and 3D/Photo fixes ---")
@@ -605,13 +605,12 @@ def run_vision_tests():
         assert pc_view.eraser_active is True
         assert pc_view.ruler_active is False, "Activating eraser should deactivate ruler"
 
-        # 2. Test radius synchronization
-        pc_view.slider_eraser_radius.setValue(35)
+        # 2. Test radius spinbox
+        assert not hasattr(pc_view, "slider_eraser_radius")
+        pc_view.spin_eraser_radius.setValue(0.35)
         assert abs(pc_view.eraser_radius - 0.35) < 1e-4
-        assert abs(pc_view.spin_eraser_radius.value() - 0.35) < 1e-4
         pc_view.spin_eraser_radius.setValue(0.50)
         assert abs(pc_view.eraser_radius - 0.50) < 1e-4
-        assert pc_view.slider_eraser_radius.value() == 50
 
         # 3. Test erase in full 3D cloud
         pc_view.combo_slice_mode.setCurrentIndex(0)
@@ -676,14 +675,15 @@ def run_vision_tests():
         assert len(reloaded.x) == remaining_before_switch, "Eraser changes must be auto-saved on switch!"
         print("[Pass] Auto-save on object switch verified.")
 
-        # 8. Test Dynamic UI visibility & Reset Docks button
+        # 8. Test Dynamic UI visibility & Reset Docks action
         pc_view.btn_eraser.setChecked(False)
         assert pc_view.lbl_eraser_radius.isVisible() is False
         pc_view.btn_eraser.setChecked(True)
         assert pc_view.lbl_eraser_radius.isVisible() is True
-        assert win.btn_reset_docks is not None
-        win.btn_reset_docks.click()
-        print("[Pass] Dynamic eraser UI visibility and reset docks verified.")
+        assert not hasattr(win, "btn_reset_docks")
+        assert hasattr(win, "act_reset_layout") and win.act_reset_layout is not None
+        win.act_reset_layout.trigger()
+        print("[Pass] Dynamic eraser UI visibility and reset docks menu action verified.")
 
         # 9. Test All 8 classes in CLASS_CONFIG resolve their LifeForm names accurately
         print("\n--- Testing 8 Classes LifeForm Resolution ---")
@@ -2074,7 +2074,7 @@ def run_vision_tests():
         assert win.photo_view.btn_fit.text() in ("Наложить маску", "Маска: ВКЛ")
 
         guide_dlg = UserGuideDialog(win, is_dark=True)
-        assert guide_dlg.toc_list.count() == 8
+        assert guide_dlg.toc_list.count() == 12
         html_doc = guide_dlg.browser.toHtml()
         assert "Назначение клавиш" in html_doc and "Заранее заданные настройки" in html_doc
         assert "Биндинг" not in html_doc and "пресет" not in html_doc.lower()
@@ -2146,13 +2146,13 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.4.0, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.4.1, Auto-Updater & Launcher ---")
         import time
         import zipfile
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.4.0"
+        assert ver_mod.APP_VERSION == "2.4.1"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()
@@ -2800,7 +2800,6 @@ def run_vision_tests():
             ("insp_height", win.insp_height),
             ("insp_crown", win.insp_crown),
             ("insp_status", win.insp_status),
-            ("insp_life_form", win.insp_life_form),
             ("insp_comment", win.insp_comment),
             ("search_edit", win.search_edit),
         ]:
@@ -2899,6 +2898,60 @@ def run_vision_tests():
         assert upd_mod.select_release_asset(only_zip, prefer_installer=True, strict=True) is None
 
         print("[Pass] Section 28 Keyboard-First UX, Focus Return, ё/е Completer, CSV, Debounce & Undo Polarity verified.")
+
+        # --- Section 29: Version 2.4.1 GUI Deduplication & 12-Chapter User Guide ---
+        print("\n--- Testing Section 29: Version 2.4.1 GUI Deduplication & 12-Chapter Help ---")
+        menu_titles = [act.text().replace("&", "") for act in win.menuBar().actions() if act.menu() is not None]
+        assert menu_titles == ["Файл", "Вид", "Справка"], f"Unexpected menubar titles: {menu_titles}"
+
+        help_menu = [act.menu() for act in win.menuBar().actions() if act.text().replace("&", "") == "Справка"][0]
+        help_texts = [a.text() for a in help_menu.actions() if not a.isSeparator()]
+        assert "Горячие клавиши..." not in help_texts
+        assert "Справка по назначению клавиш..." not in help_texts
+        assert any("руководство пользователя" in t.lower() for t in help_texts)
+
+        assert not hasattr(win, "insp_life_form")
+        assert not hasattr(win, "btn_theme")
+        assert not hasattr(win, "btn_reset_docks")
+        assert not hasattr(win.photo_view, "lbl_title")
+        assert not hasattr(win.point_cloud_view, "lbl_top_title")
+        assert not hasattr(win.point_cloud_view, "slider_point_size")
+        assert not hasattr(win.point_cloud_view, "slider_eraser_radius")
+        assert win.lbl_project_info.parent() is win.statusBar()
+
+        # Progressive disclosure for grid step
+        win.point_cloud_view.chk_grid.setChecked(False)
+        app.processEvents()
+        assert win.point_cloud_view.lbl_grid_step.isHidden() is True
+        assert win.point_cloud_view.combo_grid_step.isHidden() is True
+        win.point_cloud_view.chk_grid.setChecked(True)
+        app.processEvents()
+        assert win.point_cloud_view.lbl_grid_step.isHidden() is False
+        assert win.point_cloud_view.combo_grid_step.isHidden() is False
+        win.point_cloud_view.chk_grid.setChecked(False)
+
+        # Eraser reset vs restore backup disambiguation
+        assert win.point_cloud_view.btn_eraser_reset.text() == "Сбросить правки"
+        assert win.point_cloud_view.btn_eraser_restore_bak.text() == "Вернуть исходное"
+        assert win.point_cloud_view.btn_eraser_reset.isEnabled() is False
+
+        # Expanded 12-chapter UserGuideDialog
+        from vision_app import UserGuideDialog
+        guide_dlg = UserGuideDialog(win, is_dark=True)
+        chapters = guide_dlg._chapters()
+        assert len(chapters) == 12, f"Expected 12 help chapters, got {len(chapters)}"
+        assert guide_dlg.toc_list.count() == 12
+        assert [c[0] for c in chapters] == [f"sec{i}" for i in range(1, 13)]
+        full_help_lower = guide_dlg.browser.toPlainText().lower()
+        for bad_term in ("биндинг", "пресет", "валидатор", "хоткей", "тулбар"):
+            assert bad_term not in full_help_lower, f"Unexpected anglicism in help: {bad_term}"
+        guide_dlg.show_section("sec10")
+        assert guide_dlg.toc_list.currentRow() == 9
+        guide_dlg.search_edit.setText("мини-карты")
+        guide_dlg._find_next()
+        assert "мини-карты" in full_help_lower
+        guide_dlg.close()
+        print("[Pass] Section 29 GUI Deduplication & 12-Chapter UserGuideDialog verified.")
 
         if win.table_model:
             win.table_model.is_dirty = False

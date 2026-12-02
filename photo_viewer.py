@@ -256,11 +256,6 @@ class PhotoViewer(QtWidgets.QWidget):
         tb_layout.setSpacing(6)
         tb_layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
 
-        self.lbl_title = QtWidgets.QLabel("Фотография объекта")
-        self.lbl_title.setStyleSheet("font-weight: bold; color: #edf2f4; font-size: 11px;")
-        self.lbl_title.setVisible(False)
-        tb_layout.addWidget(self.lbl_title)
-
         # Кнопки переключения ракурсов
         self.btn_prev = QtWidgets.QPushButton()
         self.btn_prev.setToolTip("Предыдущее фото (клавиша A / Ф или стрелка влево)")
@@ -373,14 +368,12 @@ class PhotoViewer(QtWidgets.QWidget):
         self.scroll_tb.set_dark_theme(is_dark)
         if is_dark:
             self.toolbar.setStyleSheet("background-color: #2b2d42; border-bottom: 1px solid #3d405b; padding: 2px;")
-            self.lbl_title.setStyleSheet("font-weight: bold; color: #edf2f4; font-size: 11px;")
             self.lbl_counter.setStyleSheet("color: #edf2f4; font-weight: bold; padding: 0 4px;")
             self.lbl_photo_name.setStyleSheet("color: #8d99ae; font-size: 10px; font-family: Consolas;")
             self.placeholder.setStyleSheet("background-color: #131418;")
             self.lbl_placeholder_text.setStyleSheet("color: #8d99ae; font-size: 12px; line-height: 1.4;")
         else:
             self.toolbar.setStyleSheet("background-color: #f1f3f5; border-bottom: 1px solid #ced4da; padding: 2px;")
-            self.lbl_title.setStyleSheet("font-weight: bold; color: #212529; font-size: 11px;")
             self.lbl_counter.setStyleSheet("color: #212529; font-weight: bold; padding: 0 4px;")
             self.lbl_photo_name.setStyleSheet("color: #495057; font-size: 10px; font-family: Consolas;")
             self.placeholder.setStyleSheet("background-color: #131418;")
@@ -514,10 +507,8 @@ class PhotoViewer(QtWidgets.QWidget):
         self.btn_next.setEnabled(has_multiple and self.current_index < len(self.photos) - 1)
 
     def set_floating_state(self, is_floating: bool):
-        """Обновляет надпись и иконку кнопки открепления/закрепления окна и видимость заголовка."""
+        """Обновляет надпись и иконку кнопки открепления/закрепления окна."""
         is_dark = getattr(self, "is_dark_theme", True)
-        if hasattr(self, "lbl_title"):
-            self.lbl_title.setVisible(bool(is_floating))
         if is_floating:
             self.btn_dock_toggle.setText("Закрепить")
             self.btn_dock_toggle.setIcon(get_icon("minimize-2", is_dark=is_dark, size=16))
