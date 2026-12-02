@@ -23,6 +23,7 @@ except ImportError:
 
 
 MAX_MASK_CACHE = 32
+MAX_MASK_CACHE_BYTES = 128 * 1024 * 1024
 
 
 DEFAULT_COLUMNS = [
@@ -119,7 +120,7 @@ def detect_class_from_string(val: str) -> Optional[str]:
     return None
 
 
-def detect_class_from_filename(fn: str) -> str:
+def detect_class_from_filename(fn: str, default: Optional[str] = 't') -> Optional[str]:
     """Извлекает префикс класса из имени файла или пути (t_0001 -> t, b_0002 -> b, a_0003 -> a)."""
     p = Path(fn)
     stem = p.stem.lower()
@@ -144,12 +145,12 @@ def detect_class_from_filename(fn: str) -> str:
             return 'b'
         if part_lower.startswith(('anthro', 'antrop')):
             return 'a'
-    return 't'
+    return default
 
 
 def get_lifeform_name_for_filename(fn: str) -> str:
     """Возвращает русское наименование жизненной формы по имени файла (.las/.laz)."""
-    cls_code = detect_class_from_filename(fn)
+    cls_code = detect_class_from_filename(fn) or 't'
     return CLASS_CONFIG.get(cls_code, CLASS_CONFIG['t'])['name']
 
 
@@ -171,6 +172,7 @@ class TreeTableModel(QtCore.QAbstractTableModel):
     Гарантирует точную привязку данных к именам колонок независимо от их порядка в файле.
     """
     data_changed_signal = QtCore.pyqtSignal()
+    cell_edited = QtCore.pyqtSignal(int, str, object)
 
     def __init__(self, df: pd.DataFrame, parent=None):
         super().__init__(parent)
@@ -378,6 +380,7 @@ class TreeTableModel(QtCore.QAbstractTableModel):
             else:
                 self.dataChanged.emit(index, index, [QtCore.Qt.ItemDataRole.DisplayRole, QtCore.Qt.ItemDataRole.EditRole])
             self.data_changed_signal.emit()
+            self.cell_edited.emit(row, col_name, val)
             return True
         except (ValueError, TypeError):
             return False
@@ -485,7 +488,8 @@ class ProjectDataManager:
         self.mask_index: Dict[str, Path] = {}          # stem / filename -> Path to _mask.png
         self.camera_meta: Dict[str, Any] = {}          # photo_path -> camera intrinsics, T, yaw
         self.camera_meta_path: Optional[Path] = None   # Path to camera_meta.json
-        self._mask_cache: OrderedDict[str, QtGui.QPixmap] = OrderedDict() # LRU memory cache for pixmaps
+        self._mask_cache: OrderedDict[str, Tuple[QtGui.QPixmap, int]] = OrderedDict()
+        self._mask_cache_bytes: int = 0
 
         self._scan_and_load()
 
@@ -495,6 +499,7 @@ class ProjectDataManager:
         self.photo_index.clear()
         self.mask_index.clear()
         self._mask_cache.clear()
+        self._mask_cache_bytes = 0
 
         # Поиск папки photos
         candidate_photos = self.project_dir / "photos"
@@ -589,52 +594,95 @@ class ProjectDataManager:
                 except Exception as ex_m:
                     print(f"Предупреждение: ошибка чтения {mc.name}: {ex_m}")
 
+    @staticmethod
+    def _read_csv_auto(csv_path: Path) -> Optional[pd.DataFrame]:
+        """Читает CSV с автоопределением кодировки и разделителя (',' или ';')."""
+        for enc in ['utf-8-sig', 'utf-8', 'cp1251']:
+            try:
+                sample = ""
+                with open(csv_path, 'r', encoding=enc, errors='replace') as f:
+                    for _ in range(5):
+                        line = f.readline()
+                        if not line:
+                            break
+                        sample += line
+                first_line = sample.splitlines()[0] if sample.splitlines() else ""
+                sep = ';' if (first_line.count(';') > first_line.count(',')) else ','
+                df = pd.read_csv(csv_path, encoding=enc, sep=sep)
+                if len(df.columns) == 1 and sep == ',' and ';' in str(df.columns[0]):
+                    df = pd.read_csv(csv_path, encoding=enc, sep=';')
+                return df
+            except Exception:
+                continue
+        return None
+
     def _scan_and_load(self):
         self._rebuild_indexes()
 
-        # Поиск табличных файлов
-        def _get_candidates(pattern_pref: str, pattern_all: str) -> List[Path]:
-            cands = [p for p in self.project_dir.glob(pattern_pref) if not p.name.startswith(('~$', '.'))]
-            if not cands:
-                cands = [p for p in self.project_dir.glob(pattern_all) if not p.name.startswith(('~$', '.'))]
-            return sorted(cands, key=lambda p: p.name)
+        # Поиск табличных файлов (с приоритетом проектных *_Tree_WGS.*)
+        def _split_candidates(pattern_pref: str, pattern_all: str) -> Tuple[List[Path], List[Path]]:
+            pref = sorted(
+                [p for p in self.project_dir.glob(pattern_pref) if not p.name.startswith(('~$', '.'))],
+                key=lambda p: p.name,
+            )
+            all_cands = sorted(
+                [p for p in self.project_dir.glob(pattern_all) if not p.name.startswith(('~$', '.'))],
+                key=lambda p: p.name,
+            )
+            return pref, all_cands
 
-        csv_candidates = _get_candidates('*_Tree_WGS.csv', '*.csv')
-        xlsx_candidates = _get_candidates('*_Tree_WGS.xlsx', '*.xlsx')
-        gpkg_candidates = _get_candidates('*_Tree_WGS.gpkg', '*.gpkg')
+        csv_pref, csv_all = _split_candidates('*_Tree_WGS.csv', '*.csv')
+        xlsx_pref, xlsx_all = _split_candidates('*_Tree_WGS.xlsx', '*.xlsx')
+        gpkg_pref, gpkg_all = _split_candidates('*_Tree_WGS.gpkg', '*.gpkg')
 
-        self.csv_path = csv_candidates[0] if csv_candidates else None
-        self.xlsx_path = xlsx_candidates[0] if xlsx_candidates else None
-        self.gpkg_path = gpkg_candidates[0] if gpkg_candidates else None
+        self.csv_path = (csv_pref or csv_all)[0] if (csv_pref or csv_all) else None
+        self.xlsx_path = (xlsx_pref or xlsx_all)[0] if (xlsx_pref or xlsx_all) else None
+        self.gpkg_path = (gpkg_pref or gpkg_all)[0] if (gpkg_pref or gpkg_all) else None
 
         loaded = False
-        # Пробуем загрузить CSV
-        if self.csv_path:
-            for enc in ['utf-8-sig', 'utf-8', 'cp1251']:
-                try:
-                    self.df = pd.read_csv(self.csv_path, encoding=enc)
-                    loaded = True
-                    break
-                except Exception:
-                    continue
 
-        # Если не вышло с CSV, пробуем Excel
-        if not loaded and self.xlsx_path:
+        def _try_csv(path: Optional[Path]) -> bool:
+            if not path:
+                return False
+            df_c = self._read_csv_auto(path)
+            if df_c is not None:
+                self.df = df_c
+                return True
+            return False
+
+        def _try_xlsx(path: Optional[Path]) -> bool:
+            if not path:
+                return False
             try:
-                self.df = pd.read_excel(self.xlsx_path, sheet_name=0)
-                loaded = True
+                self.df = pd.read_excel(path, sheet_name=0)
+                return True
             except Exception:
-                pass
+                return False
 
-        # Если не вышло с Excel, пробуем GPKG
-        if not loaded and self.gpkg_path and gpd is not None:
+        def _try_gpkg(path: Optional[Path]) -> bool:
+            if not path or gpd is None:
+                return False
             try:
-                gdf = gpd.read_file(self.gpkg_path)
+                gdf = gpd.read_file(path)
                 self.crs = gdf.crs
                 self.df = pd.DataFrame(gdf)
-                loaded = True
+                return True
             except Exception:
-                pass
+                return False
+
+        # Приоритет: *_Tree_WGS.{csv,xlsx,gpkg}, затем любые csv -> xlsx -> gpkg
+        if csv_pref:
+            loaded = _try_csv(csv_pref[0])
+        if not loaded and xlsx_pref:
+            loaded = _try_xlsx(xlsx_pref[0])
+        if not loaded and gpkg_pref:
+            loaded = _try_gpkg(gpkg_pref[0])
+        if not loaded:
+            loaded = _try_csv(self.csv_path)
+        if not loaded:
+            loaded = _try_xlsx(self.xlsx_path)
+        if not loaded:
+            loaded = _try_gpkg(self.gpkg_path)
 
         # Если GPKG существует, подгружаем геометрию и CRS для сохранения
         if self.gpkg_path and gpd is not None and not self.df.empty:
@@ -735,13 +783,19 @@ class ProjectDataManager:
 
         # 5. Расчет отсутствующих геометрических метрик из облаков точек .las (Height_m, Crown_Area_m2, X, Y)
         need_geom = False
-        for col in ['Height_m', 'Crown_Area_m2', 'X', 'Y']:
-            if col in self.df.columns:
-                s_num = pd.to_numeric(self.df[col], errors='coerce')
-                cond = (s_num <= 0.0) if col in ('Height_m', 'Crown_Area_m2') else (s_num == 0.0)
-                if s_num.isna().any() or cond.any():
-                    need_geom = True
-                    break
+        if not self.df.empty:
+            h_s = pd.to_numeric(self.df.get('Height_m', 0.0), errors='coerce')
+            area_s = pd.to_numeric(self.df.get('Crown_Area_m2', 0.0), errors='coerce')
+            x_s = pd.to_numeric(self.df.get('X', 0.0), errors='coerce')
+            y_s = pd.to_numeric(self.df.get('Y', 0.0), errors='coerce')
+            is_anthro = pd.Series(
+                [self.get_class_of_row(i) == 'a' for i in range(len(self.df))],
+                index=self.df.index,
+            )
+            missing_h = h_s.isna() | (h_s <= 0.0)
+            missing_xy = x_s.isna() | y_s.isna() | ((x_s == 0.0) & (y_s == 0.0))
+            missing_area = (~is_anthro) & (area_s.isna() | (area_s <= 0.0))
+            need_geom = bool((missing_h | missing_xy | missing_area).any())
         if need_geom:
             self._fill_missing_geometry_from_las()
 
@@ -754,7 +808,9 @@ class ProjectDataManager:
             p_posix = p.as_posix()
             keys_to_del = [k for k in self._mask_cache if k in (p_res, p_str, p_posix) or p.name in k or p.stem in k]
             for k in keys_to_del:
-                self._mask_cache.pop(k, None)
+                popped = self._mask_cache.pop(k, None)
+                if isinstance(popped, tuple) and len(popped) == 2:
+                    self._mask_cache_bytes = max(0, self._mask_cache_bytes - int(popped[1]))
 
     def recalculate_row_geometry_from_las(self, row_idx: int, only_missing: bool = False) -> Dict[str, float]:
         """
@@ -851,7 +907,11 @@ class ProjectDataManager:
         area_s = pd.to_numeric(self.df.get('Crown_Area_m2', 0.0), errors='coerce').fillna(0.0)
         x_s = pd.to_numeric(self.df.get('X', 0.0), errors='coerce').fillna(0.0)
         y_s = pd.to_numeric(self.df.get('Y', 0.0), errors='coerce').fillna(0.0)
-        missing_mask = (h_s <= 0.0) | (area_s <= 0.0) | ((x_s == 0.0) & (y_s == 0.0))
+        is_anthro = pd.Series(
+            [self.get_class_of_row(i) == 'a' for i in range(len(self.df))],
+            index=self.df.index,
+        )
+        missing_mask = (h_s <= 0.0) | ((~is_anthro) & (area_s <= 0.0)) | ((x_s == 0.0) & (y_s == 0.0))
         for idx in np.flatnonzero(missing_mask.to_numpy()):
             self.recalculate_row_geometry_from_las(int(idx), only_missing=True)
 
@@ -869,13 +929,20 @@ class ProjectDataManager:
         cache_key = str(photo_path.resolve())
         if cache_key in self._mask_cache:
             self._mask_cache.move_to_end(cache_key)
-            return self._mask_cache[cache_key]
+            cached_val = self._mask_cache[cache_key]
+            return cached_val[0] if isinstance(cached_val, tuple) else cached_val
 
         def _cache_and_return(pix: QtGui.QPixmap) -> QtGui.QPixmap:
-            self._mask_cache[cache_key] = pix
+            est_bytes = max(1, pix.width() * pix.height() * 4)
+            self._mask_cache[cache_key] = (pix, est_bytes)
+            self._mask_cache_bytes += est_bytes
             self._mask_cache.move_to_end(cache_key)
-            if len(self._mask_cache) > MAX_MASK_CACHE:
-                self._mask_cache.popitem(last=False)
+            while len(self._mask_cache) > 1 and (
+                len(self._mask_cache) > MAX_MASK_CACHE or self._mask_cache_bytes > MAX_MASK_CACHE_BYTES
+            ):
+                _k, evicted = self._mask_cache.popitem(last=False)
+                if isinstance(evicted, tuple) and len(evicted) == 2:
+                    self._mask_cache_bytes = max(0, self._mask_cache_bytes - int(evicted[1]))
             return pix
 
         # 1. Поиск заранее сгенерированного файла маски на диске (.png, .jpg, .jpeg)
@@ -972,11 +1039,26 @@ class ProjectDataManager:
             size = reader.size()
             if not size.isValid():
                 return None
-            img_w, img_h = size.width(), size.height()
+            raw_w, raw_h = size.width(), size.height()
             trans = reader.transformation()
-            if hasattr(QtGui, "QImageIOHandler") and hasattr(QtGui.QImageIOHandler, "Transformation"):
-                if bool(trans & QtGui.QImageIOHandler.Transformation.TransformationRotate90):
-                    img_w, img_h = img_h, img_w
+            tr_cls = getattr(QtGui.QImageIOHandler, "Transformation", None)
+            needs_swap = bool(
+                tr_cls is not None
+                and (trans & tr_cls.TransformationRotate90)
+            )
+            rot_w, rot_h = (raw_h, raw_w) if needs_swap else (raw_w, raw_h)
+
+            # Определяем, откалибрована ли камера под сырые (без EXIF) или повёрнутые размеры кадра
+            apply_exif_after = False
+            img_w, img_h = rot_w, rot_h
+            if tr_cls is not None and trans != tr_cls.TransformationNone:
+                cx_val = float(params.get('cx', rot_w / 2.0))
+                cy_val = float(params.get('cy', rot_h / 2.0))
+                err_raw = abs(cx_val - raw_w / 2.0) + abs(cy_val - raw_h / 2.0)
+                err_rot = abs(cx_val - rot_w / 2.0) + abs(cy_val - rot_h / 2.0)
+                if needs_swap and err_raw + 1.0 < err_rot:
+                    img_w, img_h = raw_w, raw_h
+                    apply_exif_after = True
 
             pts_h = np.hstack((pts, np.ones((len(pts), 1), dtype=pts.dtype)))
             pts_cam = (T @ pts_h.T).T
@@ -1013,8 +1095,22 @@ class ProjectDataManager:
             # Напрямую создаем QImage в формате RGBA8888 без вызова cv2.cvtColor
             h, w, ch = mask_rgba.shape
             bytes_per_line = ch * w
-            qimg = QtGui.QImage(mask_rgba.data, w, h, bytes_per_line, QtGui.QImage.Format.Format_RGBA8888)
-            pix = QtGui.QPixmap.fromImage(qimg.copy())
+            qimg = QtGui.QImage(mask_rgba.data, w, h, bytes_per_line, QtGui.QImage.Format.Format_RGBA8888).copy()
+            if apply_exif_after and tr_cls is not None:
+                xform = QtGui.QTransform()
+                if trans & tr_cls.TransformationMirror:
+                    xform.scale(-1, 1)
+                if trans & tr_cls.TransformationFlip:
+                    xform.scale(1, -1)
+                if trans == tr_cls.TransformationRotate90 or trans == tr_cls.TransformationMirrorAndRotate90:
+                    xform.rotate(90)
+                elif trans == tr_cls.TransformationRotate180:
+                    xform.rotate(180)
+                elif trans == tr_cls.TransformationRotate270:
+                    xform.rotate(270)
+                if not xform.isIdentity():
+                    qimg = qimg.transformed(xform)
+            pix = QtGui.QPixmap.fromImage(qimg)
             return _cache_and_return(pix)
         except Exception as e:
             print(f"Ошибка динамического построения маски для {photo_path.name}: {e}")
@@ -1068,22 +1164,24 @@ class ProjectDataManager:
 
         return res_paths
 
-    def get_class_of_row(self, row_idx: int) -> str:
-        """Определяет текущий класс строки ('t', 'b', 'g', etc.)."""
-        if row_idx < 0 or row_idx >= len(self.df):
-            return 't'
-
-        # 1. По пути к файлу .las
-        row_dict = self.df.iloc[row_idx].to_dict()
+    def get_class_of_row(self, row_idx_or_dict: Any) -> str:
+        """Определяет текущий класс строки ('t', 'b', 'g', etc.) по индексу или словарю строки."""
+        if isinstance(row_idx_or_dict, dict):
+            row_dict = row_idx_or_dict
+        else:
+            row_idx = int(row_idx_or_dict)
+            if row_idx < 0 or row_idx >= len(self.df):
+                return 't'
+            row_dict = self.df.iloc[row_idx].to_dict()
         las_p = self.get_las_path_for_row(row_dict)
         if las_p:
             p_name = las_p.parent.name.lower()
             if p_name in CLASS_CONFIG:
                 return p_name
 
-        # 2. По имени файла
+        # 2. По имени файла (только если явно распознан префикс или папка)
         fn = str(row_dict.get('FileName', '') or '')
-        c_fn = detect_class_from_filename(fn)
+        c_fn = detect_class_from_filename(fn, default=None)
         if c_fn:
             return c_fn
 
@@ -1640,3 +1738,151 @@ class ProjectDataManager:
                 except Exception:
                     pass
             return False, f"Ошибка при сохранении: {str(e)}"
+
+    @staticmethod
+    def _safe_coord_float(val: Any) -> Optional[float]:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return None
+        try:
+            s = str(val).replace(',', '.').strip()
+            if not s or s.lower() in ('nan', 'none'):
+                return None
+            res = float(s)
+            return res if np.isfinite(res) else None
+        except (ValueError, TypeError):
+            return None
+
+    def get_map_points(self, df: Optional[pd.DataFrame] = None) -> Tuple[List[Dict[str, Any]], str]:
+        """
+        Возвращает список точечных объектов для мини-карты в WGS84 (EPSG:4326)
+        с приоритетом геометрии из GeoPackage (.gpkg) и резервным использованием Lat/Lon из таблицы.
+        """
+        target_df = df if df is not None else self.df
+        if target_df is None or target_df.empty:
+            return [], "Нет объектов"
+
+        n_rows = len(target_df)
+        row_geoms: List[Any] = [None] * n_rows
+        crs_to_use = self.crs
+        used_gpkg_source = False
+
+        if 'geometry' in target_df.columns:
+            raw_geoms = target_df['geometry'].tolist()
+            for i, g in enumerate(raw_geoms):
+                if isinstance(g, str) and g.strip():
+                    try:
+                        import shapely.wkt
+                        g = shapely.wkt.loads(g)
+                    except Exception:
+                        g = None
+                if g is not None and not getattr(g, 'is_empty', True):
+                    row_geoms[i] = g
+            if self.gpkg_path is not None and self.gpkg_path.exists() and any(g is not None for g in row_geoms):
+                used_gpkg_source = True
+
+        if not any(g is not None for g in row_geoms) and self.gpkg_path is not None and self.gpkg_path.exists() and gpd is not None:
+            try:
+                gdf = gpd.read_file(self.gpkg_path)
+                crs_to_use = gdf.crs or crs_to_use
+                if 'geometry' in gdf.columns and not gdf.empty:
+                    assigned = False
+                    if 'FileName' in gdf.columns and 'FileName' in target_df.columns:
+                        g_map = dict(zip(gdf['FileName'].astype(str), gdf.geometry))
+                        mapped = [g_map.get(str(fn), None) for fn in target_df['FileName']]
+                        if any(g is not None for g in mapped):
+                            row_geoms = mapped
+                            assigned = True
+                    if not assigned and len(gdf) == n_rows:
+                        row_geoms = list(gdf.geometry.values)
+                        assigned = True
+                    if assigned and any(g is not None for g in row_geoms):
+                        used_gpkg_source = True
+            except Exception:
+                pass
+
+        # Перепроецирование в EPSG:4326 при необходимости
+        gpkg_latlon: Dict[int, Tuple[float, float]] = {}
+        valid_pairs = [(i, g) for i, g in enumerate(row_geoms) if g is not None and not getattr(g, 'is_empty', True)]
+        if valid_pairs:
+            valid_indices = [p[0] for p in valid_pairs]
+            valid_geoms = [p[1] for p in valid_pairs]
+            if gpd is not None and crs_to_use is not None:
+                try:
+                    gs = gpd.GeoSeries(valid_geoms, crs=crs_to_use)
+                    if str(gs.crs).upper() not in ('EPSG:4326', 'WGS84', 'OGC:CRS84'):
+                        gs = gs.to_crs("EPSG:4326")
+                    valid_geoms = list(gs.values)
+                except Exception:
+                    pass
+
+            for idx_row, geom in zip(valid_indices, valid_geoms):
+                try:
+                    if geom is None or geom.is_empty:
+                        continue
+                    pt = geom if geom.geom_type == 'Point' else geom.centroid
+                    lon = float(pt.x)
+                    lat = float(pt.y)
+                    if not (np.isfinite(lat) and np.isfinite(lon)):
+                        continue
+                    if abs(lat) <= 90.0 and abs(lon) <= 180.0 and not (abs(lat) < 1e-9 and abs(lon) < 1e-9):
+                        gpkg_latlon[idx_row] = (lat, lon)
+                except Exception:
+                    continue
+
+        points: List[Dict[str, Any]] = []
+        used_fallback = False
+
+        for r in range(n_rows):
+            row = target_df.iloc[r]
+            latlon = gpkg_latlon.get(r)
+            if latlon is None:
+                lat_v = self._safe_coord_float(row.get('Lat'))
+                lon_v = self._safe_coord_float(row.get('Lon'))
+                if (
+                    lat_v is not None
+                    and lon_v is not None
+                    and abs(lat_v) <= 90.0
+                    and abs(lon_v) <= 180.0
+                    and not (abs(lat_v) < 1e-9 and abs(lon_v) < 1e-9)
+                ):
+                    latlon = (lat_v, lon_v)
+                    used_fallback = True
+            if latlon is None:
+                continue
+
+            fn = str(row.get('FileName', '') or '').strip()
+            lf = str(row.get('LifeForm', '') or '').strip()
+            sp = str(row.get('Species', '') or '').strip()
+            st = str(row.get('Status', '') or '').strip()
+            if sp.lower() in ('nan', 'none'):
+                sp = ''
+            if st.lower() in ('nan', 'none'):
+                st = ''
+            cls_code = self.get_class_of_row(row.to_dict())
+            diam = self._safe_coord_float(row.get('Diam_cm')) or 0.0
+            height = self._safe_coord_float(row.get('Height_m')) or 0.0
+
+            points.append({
+                "row_idx": int(r),
+                "lat": float(latlon[0]),
+                "lon": float(latlon[1]),
+                "filename": fn,
+                "class_code": cls_code,
+                "life_form": lf,
+                "species": sp,
+                "status": st,
+                "diam_cm": float(diam),
+                "height_m": float(height),
+            })
+
+        if gpkg_latlon:
+            if used_gpkg_source and self.gpkg_path is not None:
+                source_label = f"GeoPackage ({self.gpkg_path.name})"
+            else:
+                source_label = "Геометрия проекта"
+        elif used_fallback:
+            source_label = "Координаты таблицы (Широта / Долгота)"
+        else:
+            source_label = "Координаты отсутствуют"
+
+        return points, source_label

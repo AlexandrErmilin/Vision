@@ -20,6 +20,18 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from version import APP_NAME, APP_VERSION, get_bundle_dir, get_user_data_dir, is_frozen_app
 
 
+def _rotate_log_if_large(path: Path, max_bytes: int) -> None:
+    """Ротирует журнал в .old при превышении заданного размера."""
+    try:
+        if path.exists() and path.stat().st_size > max_bytes:
+            old_path = path.with_suffix(path.suffix + ".old")
+            if old_path.exists():
+                old_path.unlink(missing_ok=True)
+            path.replace(old_path)
+    except Exception:
+        pass
+
+
 def _setup_safe_streams() -> Path:
     """Гарантирует наличие рабочих sys.stdout/stderr и возвращает путь к папке журналов."""
     log_dir = get_user_data_dir() / "logs"
@@ -29,6 +41,7 @@ def _setup_safe_streams() -> Path:
         log_dir = Path(os.environ.get("TEMP") or ".")
 
     log_file = log_dir / "vision.log"
+    _rotate_log_if_large(log_file, 5 * 1024 * 1024)
     if sys.stdout is None or sys.stderr is None:
         try:
             stream = open(log_file, "a", encoding="utf-8", buffering=1)
@@ -42,27 +55,37 @@ def _setup_safe_streams() -> Path:
 
 
 def _install_crash_hook(log_dir: Path) -> None:
-    """Перехватывает необработанные исключения, сохраняет отчёт и показывает понятное окно."""
+    """Перехватывает необработанные исключения, сохраняет отчёт и показывает понятное окно (GUI-поток)."""
     crash_log = log_dir / "crash.log"
+    state = {"in_hook": False}
 
     def _handle_exception(exc_type, exc_value, exc_tb):
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc_value, exc_tb)
             return
-        details = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        if state["in_hook"]:
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        state["in_hook"] = True
         try:
-            with open(crash_log, "a", encoding="utf-8") as f:
-                f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
-                f.write(details)
-        except Exception:
-            pass
-        if QtWidgets.QApplication.instance() is not None:
-            QtWidgets.QMessageBox.critical(
-                None,
-                "Критическая ошибка",
-                f"Произошёл непредвиденный сбой в работе программы.\n\n"
-                f"{exc_value}\n\nПодробности сохранены в файл:\n{crash_log}",
-            )
+            _rotate_log_if_large(crash_log, 2 * 1024 * 1024)
+            details = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            try:
+                with open(crash_log, "a", encoding="utf-8") as f:
+                    f.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+                    f.write(details)
+            except Exception:
+                pass
+            app = QtWidgets.QApplication.instance()
+            if app is not None and QtCore.QThread.currentThread() == app.thread():
+                QtWidgets.QMessageBox.critical(
+                    None,
+                    "Критическая ошибка",
+                    f"Произошёл непредвиденный сбой в работе программы.\n\n"
+                    f"{exc_value}\n\nПодробности сохранены в файл:\n{crash_log}",
+                )
+        finally:
+            state["in_hook"] = False
 
     sys.excepthook = _handle_exception
 
@@ -133,6 +156,8 @@ def _run_self_test(out_json: str) -> int:
         "packaging",
         "version",
         "updater",
+        "project_validator",
+        "minimap_window",
         "species_data",
         "attribute_model",
         "photo_viewer",

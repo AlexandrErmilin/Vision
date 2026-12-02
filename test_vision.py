@@ -3,6 +3,8 @@ import shutil
 import tempfile
 import os
 os.environ.setdefault("VISION_DISABLE_AUTO_UPDATE", "1")
+os.environ.setdefault("VISION_DISABLE_UI_STATE", "1")
+os.environ.setdefault("VISION_DISABLE_NETWORK_TILES", "1")
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -1756,7 +1758,8 @@ def run_vision_tests():
         orig_comment_row0 = str(orig_row0.get('Comment', '') or '')
         win.insp_comment.setPlainText("Автосохранение_тест_24")
         app.processEvents()
-        assert not win.table_model.is_dirty, "Auto-save must clear is_dirty immediately after applied edit"
+        win.flush_auto_save()
+        assert not win.table_model.is_dirty, "Auto-save must clear is_dirty after flush"
 
         # Verify persisted on disk without clicking Save
         sec23_csv = sec23_proj / "Sec23_StayAtRow_Tree_WGS.csv"
@@ -1767,6 +1770,7 @@ def run_vision_tests():
         # Restore original comment with auto-save still on, then turn auto-save back off
         win.insp_comment.setPlainText(orig_comment_row0)
         app.processEvents()
+        win.flush_auto_save()
         assert not win.table_model.is_dirty
         win.set_auto_save(False, save_settings=False)
         assert not win.chk_auto_save.isChecked()
@@ -2142,13 +2146,13 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.3.4, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.4.0, Auto-Updater & Launcher ---")
         import time
         import zipfile
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.3.4"
+        assert ver_mod.APP_VERSION == "2.4.0"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()
@@ -2478,6 +2482,423 @@ def run_vision_tests():
         pcv_perf.cancel_unsaved_eraser_edits()
         pcv_perf.btn_eraser.setChecked(False)
         print("[Pass] 26.E 3D eraser float32 cache, throttled drag flush, and 200k cloud handling verified.")
+
+        # --- Section 27: Version 2.4.0 Project Validator, UI Persistence & Mini-Map (OSM/OTM + GPKG) ---
+        print("\n--- Testing Section 27: Project Validator, UI Persistence & Mini-Map (2.4.0) ---")
+        from project_validator import validate_project, ProjectValidationDialog
+        from minimap_window import (
+            MiniMapWindow,
+            latlon_to_world_px,
+            world_px_to_latlon,
+            compute_tile_source,
+        )
+
+        # 27.A: Project integrity check & dialog
+        sec27_val_dir = test_dir / "sec27_validator_proj"
+        create_mock_tree_las(sec27_val_dir / "t" / "t_0001.las")
+        create_mock_tree_las(sec27_val_dir / "t" / "t_0099.las")  # untracked orphan on disk
+        (sec27_val_dir / "_tmp_ren_deadbeef").mkdir(parents=True, exist_ok=True)
+        (sec27_val_dir / "photos" / "t").mkdir(parents=True, exist_ok=True)
+        dummy_jpg_27 = sec27_val_dir / "photos" / "t" / "t_0001.jpg"
+        cv2.imwrite(str(dummy_jpg_27), np.zeros((64, 64, 3), dtype=np.uint8))
+
+        val_rows = [
+            {
+                "FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "",
+                "Diam_cm": 0.0, "Height_m": 0.2, "Crown_Area_m2": 3.0,
+                "Status": "Аварийное", "Comment": "", "X": 412300.0, "Y": 6123450.0,
+                "Lat": 0.0, "Lon": 0.0, "photos": "",
+            },
+            {
+                "FileName": "t_0001.las", "LifeForm": "Кустарник", "Species": "Берёза",
+                "Diam_cm": 250.0, "Height_m": 65.0, "Crown_Area_m2": 4.0,
+                "Status": "Хорошее", "Comment": "", "X": 0.0, "Y": 0.0,
+                "Lat": 55.75, "Lon": 37.61, "photos": "photos/t/missing_photo.jpg",
+            },
+            {
+                "FileName": "t_0002.las", "LifeForm": "Дерево", "Species": "Сосна",
+                "Diam_cm": 24.0, "Height_m": 15.0, "Crown_Area_m2": 6.0,
+                "Status": "Хорошее", "Comment": "", "X": 412310.0, "Y": 6123460.0,
+                "Lat": 55.751, "Lon": 37.612, "photos": "",
+            },
+        ]
+        pd.DataFrame(val_rows).to_csv(sec27_val_dir / "val_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        dm_val = ProjectDataManager(sec27_val_dir)
+        report_val = validate_project(dm_val)
+        msgs_all = " | ".join(iss.message for iss in report_val["issues"])
+        assert report_val["summary"]["errors"] >= 3  # _tmp_ren_, duplicate FileName, missing t_0002.las
+        assert "_tmp_ren_deadbeef" in msgs_all
+        assert "Повторяющееся имя файла" in msgs_all
+        assert "Не найден файл облака точек" in msgs_all
+        assert "Неучтённый файл облака" in msgs_all
+        assert "Не заполнена порода" in msgs_all
+        assert "Диаметр = 0 см" in msgs_all
+        assert "Аномально большой диаметр" in msgs_all
+        assert "Аномально большая высота" in msgs_all
+        assert "Отсутствуют координаты" in msgs_all
+        assert "Битая ссылка на фото" in msgs_all
+        assert "Аварийное" in msgs_all
+
+        win.load_project(sec27_val_dir)
+        app.processEvents()
+        val_dlg = ProjectValidationDialog(report_val, refresh_callback=lambda: validate_project(dm_val), parent=win, is_dark=True)
+        assert "Проверка" in val_dlg.windowTitle() and "Валидатор" not in val_dlg.windowTitle()
+        assert val_dlg.table.rowCount() == len(report_val["issues"])
+        val_dlg.combo_severity.setCurrentIndex(1)  # "Ошибки"
+        assert val_dlg.table.rowCount() == report_val["summary"]["errors"]
+        val_dlg.combo_severity.setCurrentIndex(0)
+        csv_rep_path = test_dir / "val_report.csv"
+        val_dlg.export_to_csv(csv_rep_path)
+        assert csv_rep_path.exists() and "Повторяющееся имя файла" in csv_rep_path.read_text(encoding="utf-8-sig")
+        jumped_rows = []
+        val_dlg.jump_to_row.connect(lambda r: jumped_rows.append(r))
+        val_dlg.jump_to_row.connect(win.select_source_row)
+        # Select first issue that has a row_index
+        for idx_i, iss in enumerate(val_dlg._filtered_issues):
+            if iss.row_index is not None and iss.row_index > 0:
+                val_dlg.table.selectRow(idx_i)
+                val_dlg._on_jump_clicked()
+                break
+        assert len(jumped_rows) == 1 and win._current_row_idx == jumped_rows[0]
+        val_dlg.close()
+        val_dlg_light = ProjectValidationDialog(report_val, parent=win, is_dark=False)
+        val_dlg_light.close()
+        assert hasattr(win, "btn_validate_project") and win.btn_validate_project.text() == "Проверка"
+        print("[Pass] 27.A Project validator & ProjectValidationDialog verified.")
+
+        # 27.B: UI State persistence & Recent Projects (isolated INI QSettings)
+        ini_file = test_dir / "ui_state_test.ini"
+        qset_test = QtCore.QSettings(str(ini_file), QtCore.QSettings.Format.IniFormat)
+        win.resize(1180, 740)
+        win.point_cloud_view.combo_color.setCurrentIndex(1)
+        win.point_cloud_view.set_point_size(6)
+        win.point_cloud_view.chk_grid.setChecked(True)
+        win.table_view.setColumnWidth(0, 195)
+        win.save_ui_state(qset_test)
+        win._record_recent_project(sec27_val_dir, settings=qset_test)
+        qset_test.sync()
+
+        # Mutate widgets and then restore
+        win.resize(980, 620)
+        win.point_cloud_view.combo_color.setCurrentIndex(0)
+        win.point_cloud_view.set_point_size(3)
+        win.point_cloud_view.chk_grid.setChecked(False)
+        win.table_view.setColumnWidth(0, 120)
+        assert win.restore_ui_state(qset_test) is True
+        assert win.point_cloud_view.combo_color.currentIndex() == 1
+        assert win.point_cloud_view.point_size == 6
+        assert win.point_cloud_view.chk_grid.isChecked() is True
+        assert win.table_view.columnWidth(0) == 195
+        win._rebuild_recent_projects_menu(settings=qset_test)
+        assert any("sec27_validator_proj" in act.text() for act in win.menu_recent_projects.actions())
+        # Restore defaults so win stays clean
+        win.point_cloud_view.combo_color.setCurrentIndex(0)
+        win.point_cloud_view.chk_grid.setChecked(False)
+        win.reset_dock_layout()
+        print("[Pass] 27.B UI state persistence, column widths, 3D prefs, and recent projects verified.")
+
+        # 27.C: Mini-map math, overzoom, GPKG EPSG:4326 & EPSG:3857 points, and interactive sync
+        wx_t, wy_t = latlon_to_world_px(55.751244, 37.618423, 18.0)
+        lat_back, lon_back = world_px_to_latlon(wx_t, wy_t, 18.0)
+        assert abs(lat_back - 55.751244) < 1e-6 and abs(lon_back - 37.618423) < 1e-6
+
+        rz_osm, rx_osm, ry_osm, rrect_osm = compute_tile_source(20, 4, 8, max_native_zoom=19)
+        assert (rz_osm, rx_osm, ry_osm) == (19, 2, 4)
+        assert abs(rrect_osm.width() - 128.0) < 1e-6
+        rz_otm, rx_otm, ry_otm, rrect_otm = compute_tile_source(19, 4, 8, max_native_zoom=17)
+        assert (rz_otm, rx_otm, ry_otm) == (17, 1, 2)
+        assert abs(rrect_otm.width() - 64.0) < 1e-6
+
+        # Project with projected GPKG (EPSG:3857)
+        sec27_map_proj = test_dir / "sec27_map_3857"
+        create_mock_tree_las(sec27_map_proj / "t" / "t_0001.las")
+        create_mock_tree_las(sec27_map_proj / "b" / "b_0001.las")
+        df_map = pd.DataFrame([
+            {
+                "FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Берёза",
+                "Diam_cm": 24.0, "Height_m": 15.0, "Crown_Area_m2": 5.0, "Status": "Хорошее",
+            },
+            {
+                "FileName": "b_0001.las", "LifeForm": "Кустарник", "Species": "Сирень",
+                "Diam_cm": 5.0, "Height_m": 2.5, "Crown_Area_m2": 2.0, "Status": "Аварийное",
+            },
+        ])
+        df_map.to_csv(sec27_map_proj / "map_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        gdf_4326 = gpd_mod.GeoDataFrame(
+            df_map,
+            geometry=[ShpPoint(37.6184, 55.7512), ShpPoint(37.6194, 55.7522)],
+            crs="EPSG:4326",
+        )
+        gdf_3857 = gdf_4326.to_crs("EPSG:3857")
+        gdf_3857.to_file(sec27_map_proj / "map_Tree_3857.gpkg", driver="GPKG", layer="Tree")
+        dm_map = ProjectDataManager(sec27_map_proj)
+        pts_3857, src_3857 = dm_map.get_map_points()
+        assert len(pts_3857) == 2 and "GeoPackage" in src_3857
+        assert abs(pts_3857[0]["lat"] - 55.7512) < 1e-4 and abs(pts_3857[0]["lon"] - 37.6184) < 1e-4
+        assert abs(pts_3857[1]["lat"] - 55.7522) < 1e-4 and abs(pts_3857[1]["lon"] - 37.6194) < 1e-4
+
+        win.load_project(sec27_map_proj)
+        app.processEvents()
+        assert hasattr(win, "btn_minimap") and win.btn_minimap.text() == "Карта"
+        win.action_toggle_minimap()
+        mm = win.minimap_window
+        assert mm is not None and mm.isVisible() and len(mm.canvas.points) == 2
+        mm.resize(600, 480)
+        mm.canvas.fit_all_points()
+        assert mm.canvas.zoom >= 15.0
+
+        # Test basemap & color modes & paintEvent rendering (no network)
+        for bm_idx in range(mm.combo_basemap.count()):
+            mm.combo_basemap.setCurrentIndex(bm_idx)
+            mm.repaint()
+            app.processEvents()
+        mm.combo_color_by.setCurrentIndex(1)  # По состоянию
+        mm.chk_labels.setChecked(True)
+        mm.repaint()
+
+        # Test clicking point[1] on canvas selects row 1 in main window
+        cx_m, cy_m = latlon_to_world_px(mm.canvas.center_lat, mm.canvas.center_lon, mm.canvas.zoom)
+        sx1, sy1 = mm.canvas._point_screen_pos(mm.canvas.points[1], cx_m, cy_m)
+        hit1 = mm.canvas.hit_test(QtCore.QPointF(sx1, sy1))
+        assert hit1 == 1
+        mm.canvas.point_clicked.emit(mm.canvas.points[hit1]["row_idx"])
+        app.processEvents()
+        assert win._current_row_idx == 1
+
+        # Selecting row 0 in main table updates minimap selected_row
+        win.table_view.selectRow(0)
+        app.processEvents()
+        assert mm.canvas.selected_row == 0
+
+        # Smoke test on real project GPKG on disk if present
+        real_proj = Path(r"C:\Vision\Project\2026-08-12_04_Komendantsky_3_GSH_crop_segm")
+        if real_proj.is_dir():
+            dm_real = ProjectDataManager(real_proj)
+            pts_real, src_real = dm_real.get_map_points()
+            rep_real = validate_project(dm_real)
+            assert len(pts_real) == len(dm_real.df) and len(pts_real) > 0, "All real GPKG objects must resolve on mini-map"
+            assert rep_real["summary"]["total_rows"] == len(dm_real.df)
+            print(f"[Pass] Real GPKG smoke test OK ({real_proj.name}: {len(pts_real)} pts, source={src_real}).")
+
+        mm.hide()
+        print("[Pass] 27.C Mini-map math, overzoom, OSM/OTM controls, GPKG projection & sync verified.")
+
+        # --- Section 28: Keyboard-First Workflow & v2.4.0 Bugfix Regression Suite ---
+        print("\n--- Testing Section 28: Keyboard-First Workflow & v2.4.0 Refactoring ---")
+        from PyQt6 import QtTest
+        from ui_common import RussianPrefixCompleter, EditableDropdown
+
+        # 28.A: RussianPrefixCompleter ё/е sibling matching (Берёза + Бересклет)
+        comp_28 = RussianPrefixCompleter(COMMON_SPECIES)
+        comp_28.setCompletionPrefix("бере")
+        popup_matches_bere = [comp_28.completionModel().index(r, 0).data() for r in range(comp_28.completionModel().rowCount())]
+        assert "Берёза" in popup_matches_bere and "Бересклет" in popup_matches_bere, (
+            f"'бере' must show BOTH Берёза and Бересклет, got {popup_matches_bere}"
+        )
+        comp_28.setCompletionPrefix("чере")
+        popup_matches_chere = [comp_28.completionModel().index(r, 0).data() for r in range(comp_28.completionModel().rowCount())]
+        assert "Черёмуха" in popup_matches_chere and "Черемуха Маака" in popup_matches_chere, (
+            f"'чере' must show BOTH Черёмуха and Черемуха Маака, got {popup_matches_chere}"
+        )
+
+        # Clear button / empty text hides popup & Backspace emits textChanged once
+        dd_28 = EditableDropdown(COMMON_SPECIES)
+        dd_28.show()
+        dd_28.lineEdit().setFocus()
+        app.processEvents()
+        for ch in "бер":
+            QtWidgets.QApplication.sendEvent(dd_28.lineEdit(), QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, 0, QtCore.Qt.KeyboardModifier.NoModifier, ch))
+            app.processEvents()
+        assert dd_28.completer().popup().isVisible()
+        tc_count = []
+        dd_28.textChanged.connect(lambda t: tc_count.append(t))
+        QtWidgets.QApplication.sendEvent(dd_28.lineEdit(), QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Backspace, QtCore.Qt.KeyboardModifier.NoModifier, ""))
+        app.processEvents()
+        assert len(tc_count) == 1, f"Backspace should emit textChanged once, got {len(tc_count)}"
+        dd_28.setEditText("")
+        app.processEvents()
+        assert not dd_28.completer().popup().isVisible(), "Clearing text must hide completer popup"
+        dd_28.close()
+        print("[Pass] 28.A RussianPrefixCompleter ё/е siblings, clear-button popup hide & single-emit Backspace verified.")
+
+        # 28.B: Keyboard-First focus return after Enter across ALL inspector fields & search
+        sec28_proj = test_dir / "sec28_kbd_proj"
+        create_mock_tree_las(sec28_proj / "t" / "t_0001.las")
+        create_mock_tree_las(sec28_proj / "t" / "t_0002.las")
+        create_mock_tree_las(sec28_proj / "t" / "t_0003.las")
+        (sec28_proj / "photos" / "t").mkdir(parents=True, exist_ok=True)
+        for p_n in ("t_0001_1.jpg", "t_0001_2.jpg"):
+            cv2.imwrite(str(sec28_proj / "photos" / "t" / p_n), np.full((64, 64, 3), 128, dtype=np.uint8))
+
+        # Also test semicolon CSV delimiter loading on a separate CSV project
+        semi_proj = test_dir / "sec28_semi_csv"
+        create_mock_tree_las(semi_proj / "t" / "t_0001.las")
+        (semi_proj / "semi_Tree_WGS.csv").write_text(
+            "FileName;LifeForm;Species;Diam_cm;Height_m;Crown_Area_m2;Status\n"
+            "t_0001.las;Дерево;Берёза;18,5;12,0;4,5;Хорошее\n",
+            encoding="utf-8-sig",
+        )
+        dm_semi = ProjectDataManager(semi_proj)
+        assert len(dm_semi.df) == 1 and dm_semi.df.iloc[0]["Species"] == "Берёза"
+        assert abs(float(dm_semi.df.iloc[0]["Diam_cm"]) - 18.5) < 1e-6
+
+        # Test get_class_of_row LifeForm fallback when filename has no class prefix
+        nofn_proj = test_dir / "sec28_nofn_proj"
+        nofn_proj.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame([
+            {"FileName": "sample_99.las", "LifeForm": "Кустарник", "Species": "Сирень", "Diam_cm": 3.0, "Height_m": 2.0, "Crown_Area_m2": 1.0, "Status": "Хорошее"}
+        ]).to_csv(nofn_proj / "nofn_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        dm_nofn = ProjectDataManager(nofn_proj)
+        assert dm_nofn.get_class_of_row(0) == "b", f"Expected LifeForm fallback 'b', got {dm_nofn.get_class_of_row(0)}"
+
+        pd.DataFrame([
+            {"FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Берёза", "Diam_cm": 20.0, "Height_m": 14.0, "Crown_Area_m2": 5.0, "Status": "Хорошее"},
+            {"FileName": "t_0002.las", "LifeForm": "Дерево", "Species": "Сосна", "Diam_cm": 30.0, "Height_m": 18.0, "Crown_Area_m2": 6.0, "Status": "Хорошее"},
+            {"FileName": "t_0003.las", "LifeForm": "Дерево", "Species": "Ель", "Diam_cm": 25.0, "Height_m": 16.0, "Crown_Area_m2": 5.5, "Status": "Хорошее"},
+        ]).to_csv(sec28_proj / "sec28_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+
+        win.load_project(sec28_proj)
+        win.show()
+        win.activateWindow()
+        app.processEvents()
+
+        # Verify EditableDropdown works even when OS sends Enter directly to focusWidget() (EditableDropdown proxy)
+        win.insp_species.setFocus()
+        win.insp_species.setText("")
+        app.processEvents()
+        for ch in "бер":
+            QtWidgets.QApplication.sendEvent(win.insp_species.lineEdit(), QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, 0, QtCore.Qt.KeyboardModifier.NoModifier, ch))
+            app.processEvents()
+        assert win.insp_species.completer().popup().isVisible()
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_Return)
+        app.processEvents()
+        assert not win._is_text_input_focused() and app.focusWidget() is win.table_view, (
+            f"Enter on EditableDropdown focusWidget must return focus to table_view, got {type(app.focusWidget()).__name__}"
+        )
+
+        # Immediately navigate rows & photos using keys after Enter!
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_S)
+        app.processEvents()
+        assert win._current_row_idx == 1, f"Expected row 1 after S, got {win._current_row_idx}"
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_W)
+        app.processEvents()
+        assert win._current_row_idx == 0, f"Expected row 0 after W, got {win._current_row_idx}"
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_D)
+        app.processEvents()
+        assert win.photo_view.current_index == 1, "D key must advance to photo 2"
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_A)
+        app.processEvents()
+        assert win.photo_view.current_index == 0, "A key must return to photo 1"
+
+        # Verify ALL other inspector & search widgets return focus on Enter / Escape!
+        for wname, inp in [
+            ("insp_species(custom)", win.insp_species),
+            ("insp_habitus", win.insp_habitus),
+            ("insp_crown_defects", win.insp_crown_defects),
+            ("insp_stem_defects", win.insp_stem_defects),
+            ("insp_diam", win.insp_diam),
+            ("insp_height", win.insp_height),
+            ("insp_crown", win.insp_crown),
+            ("insp_status", win.insp_status),
+            ("insp_life_form", win.insp_life_form),
+            ("insp_comment", win.insp_comment),
+            ("search_edit", win.search_edit),
+        ]:
+            inp.setFocus()
+            app.processEvents()
+            QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_Return)
+            app.processEvents()
+            assert not win._is_text_input_focused(), f"Enter in {wname} must return focus to navigation!"
+            assert app.focusWidget() is win.table_view, f"Expected table_view after Enter in {wname}, got {app.focusWidget()}"
+
+        # SpinBox Up arrow adjusts value (not stolen by table navigation!)
+        win.insp_diam.setValue(20.0)
+        win.insp_diam.setFocus()
+        app.processEvents()
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_Up)
+        app.processEvents()
+        assert win.insp_diam.value() > 20.0 and win._current_row_idx == 0, "Up inside SpinBox must increment SpinBox, not move row!"
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_Escape)
+        app.processEvents()
+        assert app.focusWidget() is win.table_view, "Escape in SpinBox must return focus to table_view"
+
+        # Keyboard-only quick-jump: Enter -> insp_species, Shift+Enter -> insp_diam
+        QtTest.QTest.keyClick(win.table_view, QtCore.Qt.Key.Key_Return)
+        app.processEvents()
+        assert app.focusWidget() is win.insp_species or app.focusWidget() is win.insp_species.lineEdit()
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_Escape)
+        app.processEvents()
+        QtTest.QTest.keyClick(win.table_view, QtCore.Qt.Key.Key_Return, QtCore.Qt.KeyboardModifier.ShiftModifier)
+        app.processEvents()
+        assert app.focusWidget() is win.insp_diam
+        QtTest.QTest.keyClick(app.focusWidget(), QtCore.Qt.Key.Key_Escape)
+        app.processEvents()
+        assert app.focusWidget() is win.table_view
+
+        # Russian layout on Plotter (Ц/Ы) + Russian custom binding ('й' -> 'Q')
+        ok_q, _ = win.add_custom_binding("Q", "Species", "Липа", show_warning=False, save=False)
+        assert ok_q
+        win.point_cloud_view.plotter.setFocus()
+        app.processEvents()
+        QtWidgets.QApplication.sendEvent(
+            win.point_cloud_view.plotter,
+            QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, 0x042B, QtCore.Qt.KeyboardModifier.NoModifier, "ы"),
+        )
+        app.processEvents()
+        assert win._current_row_idx == 1, f"Russian Ы with 3D plotter focused must move to row 1, got {win._current_row_idx}"
+        QtWidgets.QApplication.sendEvent(
+            win.point_cloud_view.plotter,
+            QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, 0x0419, QtCore.Qt.KeyboardModifier.NoModifier, "й"),
+        )
+        app.processEvents()
+        assert win.table_model.get_row_dict(1)["Species"] == "Липа", "Russian 'Й' must trigger 'Q' custom binding!"
+        win.clear_custom_bindings(save=False)
+
+        # Filter ё/е search + active row stays visible mid-edit when dynamicSortFilter=False
+        win.search_edit.setText("береза")
+        win._apply_search_filter()
+        assert win.proxy_model.rowCount() == 1 and win._current_row_idx == 0
+        win.insp_species.setText("Сосна_временно")
+        app.processEvents()
+        assert win._current_row_idx == 0 and win.proxy_model.rowCount() == 1, "Active filtered row must not vanish mid-typing!"
+        win.search_edit.setText("")
+        win._apply_search_filter()
+
+        # Debounced auto-save & re-entrancy
+        win.set_auto_save(True, save_settings=False)
+        win.insp_comment.setPlainText("Отложенное_28")
+        assert win._pending_auto_save is True
+        win.flush_auto_save()
+        assert not win.table_model.is_dirty
+        win.set_auto_save(False, save_settings=False)
+
+        # Reset_erased_points Undo/Redo polarity test
+        pcv28 = win.point_cloud_view
+        assert pcv28.raw_points is not None and len(pcv28.raw_points) > 10
+        n_before28 = len(pcv28.raw_points)
+        c28 = pv._vtk.vtkCoordinate()
+        c28.SetCoordinateSystemToWorld()
+        c28.SetValue(float(pcv28.raw_points[0][0]), float(pcv28.raw_points[0][1]), float(pcv28.raw_points[0][2]))
+        d28 = c28.GetComputedDisplayValue(pcv28.plotter.renderer)
+        pcv28._is_erasing = True
+        pcv28._erase_at_display_pos(d28[0], d28[1], render=False)
+        pcv28._finalize_active_eraser_stroke()
+        n_erased28 = len(pcv28.raw_points)
+        assert n_erased28 < n_before28
+        pcv28.reset_erased_points()
+        assert len(pcv28.raw_points) == n_before28
+        pcv28.undo_eraser()
+        assert len(pcv28.raw_points) == n_erased28, "Ctrl+Z after reset_erased_points() must re-apply the erased state!"
+        pcv28.redo_eraser()
+        assert len(pcv28.raw_points) == n_before28, "Ctrl+Y after undoing reset must restore all points again!"
+        pcv28.discard_unsaved_changes()
+
+        # Updater strict asset mode & fail-closed SHA256
+        assert upd_mod.select_release_asset(mock_assets, prefer_installer=True, strict=True)["name"].endswith(".exe")
+        only_zip = [a for a in mock_assets if a["name"].endswith(".zip")]
+        assert upd_mod.select_release_asset(only_zip, prefer_installer=True, strict=True) is None
+
+        print("[Pass] Section 28 Keyboard-First UX, Focus Return, ё/е Completer, CSV, Debounce & Undo Polarity verified.")
 
         if win.table_model:
             win.table_model.is_dirty = False

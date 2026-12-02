@@ -10,6 +10,7 @@
 import os
 import math
 import time
+import uuid
 import shutil
 from pathlib import Path
 from typing import Optional, Tuple, List
@@ -492,7 +493,12 @@ class PointCloudViewer(QtWidgets.QWidget):
         if hasattr(self, "btn_clear_measure"):
             self.btn_clear_measure.setIcon(get_icon("x", is_dark=is_dark, size=16))
         if hasattr(self, "btn_eraser"):
-            self.btn_eraser.setIcon(get_icon("eraser", color="#ffffff", size=16))
+            er_active = getattr(self, "eraser_active", False)
+            self.btn_eraser.setIcon(
+                get_icon("eraser", color="#ffffff", size=16)
+                if er_active
+                else get_icon("eraser", is_dark=is_dark, size=16)
+            )
         if hasattr(self, "btn_eraser_undo"):
             self.btn_eraser_undo.setIcon(get_icon("undo", is_dark=is_dark, size=16))
         if hasattr(self, "btn_eraser_redo"):
@@ -524,9 +530,15 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #ffd166; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #3d405b; color: #fff; font-weight: bold; padding: 2px 6px;")
             self.btn_auto_fit.setStyleSheet("background-color: #1b4332; color: #74c69d; font-weight: bold; border: 1px solid #2d6a4f; padding: 2px 7px;")
-            self.btn_apply_diam.setStyleSheet("background-color: #2b7a4b; color: #ffffff; font-weight: bold; padding: 2px 8px;")
+            self.btn_apply_diam.setStyleSheet(
+                "QPushButton { background-color: #2b7a4b; color: #ffffff; font-weight: bold; padding: 2px 8px; } "
+                "QPushButton:disabled { background-color: #232634; color: #6c757d; border-color: #2b2d3c; }"
+            )
             self.btn_eraser.setStyleSheet("QPushButton:checked { background-color: #d90429; color: #ffffff; font-weight: bold; border: 1px solid #ff4d6d; }")
-            self.btn_save_las.setStyleSheet("background-color: #2b7a4b; color: #ffffff; font-weight: bold; padding: 2px 8px;")
+            self.btn_save_las.setStyleSheet(
+                "QPushButton { background-color: #2b7a4b; color: #ffffff; font-weight: bold; padding: 2px 8px; } "
+                "QPushButton:disabled { background-color: #232634; color: #6c757d; border-color: #2b2d3c; }"
+            )
         else:
             self.bar_top.setStyleSheet("background-color: #f1f3f5; border-bottom: 1px solid #ced4da; padding: 2px;")
             self.bar_slice.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
@@ -537,9 +549,15 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #d48b00; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #ced4da; color: #212529; font-weight: bold; padding: 2px 6px;")
             self.btn_auto_fit.setStyleSheet("background-color: #d8f3dc; color: #1b4332; font-weight: bold; border: 1px solid #74c69d; padding: 2px 7px;")
-            self.btn_apply_diam.setStyleSheet("background-color: #2d6a4f; color: #ffffff; font-weight: bold; padding: 2px 8px;")
+            self.btn_apply_diam.setStyleSheet(
+                "QPushButton { background-color: #2d6a4f; color: #ffffff; font-weight: bold; padding: 2px 8px; } "
+                "QPushButton:disabled { background-color: #e9ecef; color: #adb5bd; border-color: #ced4da; }"
+            )
             self.btn_eraser.setStyleSheet("QPushButton:checked { background-color: #e63946; color: #ffffff; font-weight: bold; border: 1px solid #d90429; }")
-            self.btn_save_las.setStyleSheet("background-color: #2d6a4f; color: #ffffff; font-weight: bold; padding: 2px 8px;")
+            self.btn_save_las.setStyleSheet(
+                "QPushButton { background-color: #2d6a4f; color: #ffffff; font-weight: bold; padding: 2px 8px; } "
+                "QPushButton:disabled { background-color: #e9ecef; color: #adb5bd; border-color: #ced4da; }"
+            )
         self._refresh_icons()
         self.plotter.render()
 
@@ -1317,6 +1335,36 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.ruler_billboard.SetVisibility(False)
         self.plotter.render()
 
+    def _qt_pos_to_vtk_display(self, pos) -> Tuple[int, int]:
+        """Преобразует логические координаты мыши Qt в физические координаты VTK Display с учётом HiDPI и разных мониторов."""
+        pw = max(1, int(self.plotter.width()))
+        ph = max(1, int(self.plotter.height()))
+        try:
+            win_w, win_h = self.plotter.render_window.GetSize()
+        except Exception:
+            win_w, win_h = 0, 0
+        if win_w > 0 and win_h > 0:
+            sx = win_w / float(pw)
+            sy = win_h / float(ph)
+        else:
+            dpr = self.plotter.devicePixelRatioF() if hasattr(self.plotter, "devicePixelRatioF") else 1.0
+            sx = sy = float(dpr or 1.0)
+        disp_x = int(round(pos.x() * sx))
+        disp_y = int(round((ph - pos.y() - 1) * sy))
+        return disp_x, disp_y
+
+    def _find_main_statusbar(self):
+        """Находит QStatusBar главного окна, даже если окно облака точек откреплено."""
+        p = self
+        while p is not None:
+            if isinstance(p, QtWidgets.QMainWindow) and hasattr(p, "statusBar") and p.statusBar():
+                return p.statusBar()
+            p = p.parentWidget()
+        win = self.window()
+        if win is not None and hasattr(win, "statusBar") and win.statusBar():
+            return win.statusBar()
+        return None
+
     def eventFilter(self, watched, event):
         """Перехват событий мыши и клавиатуры для ластика, отката и линейки с защитой VTK от кириллицы."""
         if watched == self.plotter:
@@ -1379,9 +1427,7 @@ class PointCloudViewer(QtWidgets.QWidget):
                         self._last_eraser_sync_ts = time.monotonic()
                         self._last_brush_render_ts = self._last_eraser_sync_ts
                         pos = event.position() if hasattr(event, "position") else event.pos()
-                        scale = self.plotter.devicePixelRatioF() if hasattr(self.plotter, "devicePixelRatioF") else 1.0
-                        disp_x = int(round(pos.x() * scale))
-                        disp_y = int(round((self.plotter.height() - pos.y() - 1) * scale))
+                        disp_x, disp_y = self._qt_pos_to_vtk_display(pos)
                         self._last_brush_disp = (disp_x, disp_y)
                         self._erase_at_display_pos(disp_x, disp_y, render=False, sync_mesh=True)
                         self._update_brush_indicator(disp_x, disp_y, render=True)
@@ -1389,9 +1435,7 @@ class PointCloudViewer(QtWidgets.QWidget):
 
                 elif etype == QtCore.QEvent.Type.MouseMove:
                     pos = event.position() if hasattr(event, "position") else event.pos()
-                    scale = self.plotter.devicePixelRatioF() if hasattr(self.plotter, "devicePixelRatioF") else 1.0
-                    disp_x = int(round(pos.x() * scale))
-                    disp_y = int(round((self.plotter.height() - pos.y() - 1) * scale))
+                    disp_x, disp_y = self._qt_pos_to_vtk_display(pos)
                     now = time.monotonic()
                     if self._is_erasing:
                         if not (event.buttons() & QtCore.Qt.MouseButton.LeftButton):
@@ -1437,12 +1481,19 @@ class PointCloudViewer(QtWidgets.QWidget):
                     self._brush_mesh = None
                     self.plotter.render()
 
-            elif event.type() == QtCore.QEvent.Type.MouseMove:
-                if getattr(self, "ruler_active", False) and getattr(self, "ruler_p1", None) is not None:
+            elif getattr(self, "ruler_active", False):
+                if etype in (QtCore.QEvent.Type.MouseButtonPress, QtCore.QEvent.Type.MouseButtonDblClick):
                     pos = event.position() if hasattr(event, "position") else event.pos()
-                    scale = self.plotter.devicePixelRatioF() if hasattr(self.plotter, "devicePixelRatioF") else 1.0
-                    vtk_x = int(round(pos.x() * scale))
-                    vtk_y = int(round((self.plotter.height() - pos.y() - 1) * scale))
+                    vtk_x, vtk_y = self._qt_pos_to_vtk_display(pos)
+                    if event.button() == QtCore.Qt.MouseButton.LeftButton:
+                        self._on_ruler_click((vtk_x, vtk_y))
+                        return True
+                    if event.button() == QtCore.Qt.MouseButton.RightButton:
+                        self._on_ruler_right_click((vtk_x, vtk_y))
+                        return True
+                elif etype == QtCore.QEvent.Type.MouseMove and getattr(self, "ruler_p1", None) is not None:
+                    pos = event.position() if hasattr(event, "position") else event.pos()
+                    vtk_x, vtk_y = self._qt_pos_to_vtk_display(pos)
                     self._on_ruler_mouse_move(vtk_x, vtk_y)
 
         return super().eventFilter(watched, event)
@@ -1614,19 +1665,9 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.ruler_p1 = None
             self.ruler_p2 = None
             self._clear_ruler_visuals()
-            self.plotter.track_click_position(callback=self._on_ruler_click, side="left", viewport=True)
-            self.plotter.track_click_position(callback=self._on_ruler_right_click, side="right", viewport=True)
             self.plotter.setCursor(QtCore.Qt.CursorShape.CrossCursor)
             self.lbl_measure_result.setText("Шаг 1: укажите точку А...")
         else:
-            try:
-                self.plotter.untrack_click_position(side="left")
-            except Exception:
-                pass
-            try:
-                self.plotter.untrack_click_position(side="right")
-            except Exception:
-                pass
             self.plotter.setCursor(
                 QtCore.Qt.CursorShape.CrossCursor
                 if getattr(self, "eraser_active", False)
@@ -1918,6 +1959,7 @@ class PointCloudViewer(QtWidgets.QWidget):
         """Включение/выключение режима ластика."""
         self.eraser_active = checked
         self.plotter.setMouseTracking(bool(checked or getattr(self, "ruler_active", False)))
+        self._refresh_icons()
         self._update_eraser_ui_visibility()
 
         if checked:
@@ -2245,21 +2287,30 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.btn_eraser_redo.setEnabled(False)
         self._update_eraser_ui_visibility()
 
+    @staticmethod
+    def _unpack_eraser_entry(entry) -> Tuple[str, np.ndarray]:
+        if isinstance(entry, tuple) and len(entry) == 2:
+            return str(entry[0]), np.asarray(entry[1], dtype=np.int64)
+        return "erase", np.asarray(entry, dtype=np.int64)
+
     def undo_eraser(self):
-        """Отменяет последний мазок ластика (Ctrl+Z)."""
+        """Отменяет последний мазок ластика (или сброс точек) по Ctrl+Z."""
         if self._is_erasing:
             self._finalize_active_eraser_stroke()
         if not self.eraser_undo_stack or self.active_mask is None:
             return
-        last_stroke = self.eraser_undo_stack.pop()
-        restored_count = 0
-        if len(last_stroke) > 0:
-            last_idx = np.asarray(last_stroke, dtype=np.int64)
-            valid_idx = last_idx[(last_idx >= 0) & (last_idx < len(self.active_mask))]
+        raw_entry = self.eraser_undo_stack.pop()
+        op, idx_arr = self._unpack_eraser_entry(raw_entry)
+        changed_count = 0
+        if len(idx_arr) > 0:
+            valid_idx = idx_arr[(idx_arr >= 0) & (idx_arr < len(self.active_mask))]
             if len(valid_idx) > 0:
-                self.active_mask[valid_idx] = True
-                restored_count = len(valid_idx)
-        self.eraser_redo_stack.append(last_stroke)
+                if op == "restore":
+                    self.active_mask[valid_idx] = False
+                else:
+                    self.active_mask[valid_idx] = True
+                changed_count = len(valid_idx)
+        self.eraser_redo_stack.append(("restore", idx_arr) if op == "restore" else idx_arr)
         self.plotter.remove_actor("fitted_circle")
         self.plotter.remove_actor("circle_center")
         self.plotter.remove_actor("circle_diam_line")
@@ -2271,28 +2322,32 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.btn_eraser_reset.setEnabled(n_erased > 0 or self.has_backup_las())
         self.btn_save_las.setEnabled(self._is_cloud_modified())
         self._update_eraser_ui_visibility()
-        parent_win = self.window()
-        if parent_win and hasattr(parent_win, "statusBar") and parent_win.statusBar():
-            parent_win.statusBar().showMessage(
-                f"Откат ластика: возвращено {restored_count:,} тчк (шагов отката осталось: {len(self.eraser_undo_stack)}).",
+        sb = self._find_main_statusbar()
+        if sb is not None:
+            verb = "скрыто обратно" if op == "restore" else "возвращено"
+            sb.showMessage(
+                f"Откат ластика: {verb} {changed_count:,} тчк (шагов отката осталось: {len(self.eraser_undo_stack)}).",
                 3000,
             )
 
     def redo_eraser(self):
-        """Повторяет последнее отмененное действие ластика (Ctrl+Y / Ctrl+Shift+Z)."""
+        """Повторяет последнее отменённое действие ластика (Ctrl+Y / Ctrl+Shift+Z)."""
         if self._is_erasing:
             self._finalize_active_eraser_stroke()
         if not self.eraser_redo_stack or self.active_mask is None:
             return
-        last_stroke = self.eraser_redo_stack.pop()
-        removed_count = 0
-        if len(last_stroke) > 0:
-            last_idx = np.asarray(last_stroke, dtype=np.int64)
-            valid_idx = last_idx[(last_idx >= 0) & (last_idx < len(self.active_mask))]
+        raw_entry = self.eraser_redo_stack.pop()
+        op, idx_arr = self._unpack_eraser_entry(raw_entry)
+        changed_count = 0
+        if len(idx_arr) > 0:
+            valid_idx = idx_arr[(idx_arr >= 0) & (idx_arr < len(self.active_mask))]
             if len(valid_idx) > 0:
-                self.active_mask[valid_idx] = False
-                removed_count = len(valid_idx)
-        self.eraser_undo_stack.append(last_stroke)
+                if op == "restore":
+                    self.active_mask[valid_idx] = True
+                else:
+                    self.active_mask[valid_idx] = False
+                changed_count = len(valid_idx)
+        self.eraser_undo_stack.append(("restore", idx_arr) if op == "restore" else idx_arr)
         self.plotter.remove_actor("fitted_circle")
         self.plotter.remove_actor("circle_center")
         self.plotter.remove_actor("circle_diam_line")
@@ -2304,25 +2359,35 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.btn_eraser_reset.setEnabled(n_erased > 0 or self.has_backup_las())
         self.btn_save_las.setEnabled(self._is_cloud_modified())
         self._update_eraser_ui_visibility()
-        parent_win = self.window()
-        if parent_win and hasattr(parent_win, "statusBar") and parent_win.statusBar():
-            parent_win.statusBar().showMessage(
-                f"Повтор ластика: удалено {removed_count:,} тчк (шагов отката: {len(self.eraser_undo_stack)}).",
+        sb = self._find_main_statusbar()
+        if sb is not None:
+            verb = "возвращено" if op == "restore" else "удалено"
+            sb.showMessage(
+                f"Повтор ластика: {verb} {changed_count:,} тчк (шагов отката: {len(self.eraser_undo_stack)}).",
                 3000,
             )
 
     def reset_erased_points(self):
-        """Восстанавливает все точки, сбрасывая все действия ластика."""
+        """Восстанавливает все точки в текущем облаке (с возможностью отмены по Ctrl+Z)."""
         if self._is_erasing:
             self._finalize_active_eraser_stroke()
         if self.active_mask is None or self._orig_points is None:
             return
         if np.all(self.active_mask):
             if self.has_backup_las():
-                self.restore_from_backup_las(show_dialog=True)
+                reply = QtWidgets.QMessageBox.question(
+                    self,
+                    "Восстановление исходного облака",
+                    "Текущих несохранённых удалений нет.\n"
+                    "Восстановить исходный файл облака точек из резервной копии (.las.bak) на диске?",
+                    QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.No,
+                )
+                if reply == QtWidgets.QMessageBox.StandardButton.Yes:
+                    self.restore_from_backup_las(show_dialog=True)
             return
         erased_idx = np.where(~self.active_mask)[0]
-        self.eraser_undo_stack.append(erased_idx)
+        self.eraser_undo_stack.append(("restore", erased_idx))
         self.eraser_redo_stack.clear()
         self.active_mask.fill(True)
         self.plotter.remove_actor("fitted_circle")
@@ -2338,7 +2403,7 @@ class PointCloudViewer(QtWidgets.QWidget):
 
     def save_cleaned_las(self, custom_path: Optional[Path] = None, show_dialog: bool = True) -> bool:
         """
-        Сохраняет очищенное облако точек в файл .las с созданием резервной копии .bak.
+        Атомарно сохраняет очищенное облако точек в файл .las/.laz с созданием резервной копии .bak.
         Эмитит сигнал cloud_saved(target_path) при успешном сохранении.
         """
         if self._is_erasing:
@@ -2353,22 +2418,23 @@ class PointCloudViewer(QtWidgets.QWidget):
             return False
 
         target_path = Path(target_path)
+        tmp_path = target_path.with_name(f".{target_path.stem}.tmp_{uuid.uuid4().hex[:8]}{target_path.suffix}")
         try:
             bak_path = target_path.with_suffix(target_path.suffix + ".bak")
             if target_path.exists() and not bak_path.exists():
-                import shutil
                 shutil.copy2(target_path, bak_path)
 
             clean_las = self._orig_las[self.active_mask]
-            clean_las.write(str(target_path))
+            clean_las.write(str(tmp_path))
+            os.replace(str(tmp_path), str(target_path))
             self._saved_mask = self.active_mask.copy()
             self.btn_save_las.setEnabled(False)
             self._update_eraser_ui_visibility()
             n_erased = int(np.sum(~self.active_mask))
 
-            parent_win = self.window()
-            if parent_win and hasattr(parent_win, "statusBar") and parent_win.statusBar():
-                parent_win.statusBar().showMessage(
+            sb = self._find_main_statusbar()
+            if sb is not None:
+                sb.showMessage(
                     f"Облако {target_path.name} сохранено ({len(clean_las.x):,} тчк, стерто: {n_erased:,})",
                     6000,
                 )
@@ -2386,6 +2452,10 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.cloud_saved.emit(target_path)
             return True
         except Exception as e:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
             if show_dialog:
                 QtWidgets.QMessageBox.critical(
                     self, "Ошибка сохранения", f"Не удалось сохранить .las:\n{e}"

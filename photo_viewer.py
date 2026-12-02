@@ -12,7 +12,9 @@ except ImportError:
 _UNSET = object()
 
 MAX_PHOTO_CACHE = 24
-_PHOTO_CACHE: "OrderedDict[Tuple[str, int, int], QtGui.QPixmap]" = OrderedDict()
+MAX_PHOTO_CACHE_BYTES = 256 * 1024 * 1024
+_PHOTO_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[QtGui.QPixmap, int]]" = OrderedDict()
+_PHOTO_CACHE_BYTES = 0
 
 
 def _get_photo_cache_key(path: Union[str, Path]) -> Tuple[str, int, int]:
@@ -27,12 +29,13 @@ def _get_photo_cache_key(path: Union[str, Path]) -> Tuple[str, int, int]:
 def _load_pixmap_exif_safe(path: Union[str, Path]) -> QtGui.QPixmap:
     """
     Загружает QPixmap с автоматическим учетом EXIF-ориентации фотографии
-    и LRU-кэшированием декодированных растров (до MAX_PHOTO_CACHE штук).
+    и LRU-кэшированием декодированных растров (с ограничением по количеству и памяти).
     """
+    global _PHOTO_CACHE_BYTES
     cache_key = _get_photo_cache_key(path)
     if cache_key in _PHOTO_CACHE:
         _PHOTO_CACHE.move_to_end(cache_key)
-        return _PHOTO_CACHE[cache_key]
+        return _PHOTO_CACHE[cache_key][0]
 
     pix = QtGui.QPixmap()
     try:
@@ -48,17 +51,24 @@ def _load_pixmap_exif_safe(path: Union[str, Path]) -> QtGui.QPixmap:
         pix = QtGui.QPixmap(str(path))
 
     if not pix.isNull():
-        _PHOTO_CACHE[cache_key] = pix
+        est_bytes = max(1, pix.width() * pix.height() * 4)
+        _PHOTO_CACHE[cache_key] = (pix, est_bytes)
+        _PHOTO_CACHE_BYTES += est_bytes
         _PHOTO_CACHE.move_to_end(cache_key)
-        if len(_PHOTO_CACHE) > MAX_PHOTO_CACHE:
-            _PHOTO_CACHE.popitem(last=False)
+        while len(_PHOTO_CACHE) > 1 and (
+            len(_PHOTO_CACHE) > MAX_PHOTO_CACHE or _PHOTO_CACHE_BYTES > MAX_PHOTO_CACHE_BYTES
+        ):
+            _k, (_ev_pix, ev_bytes) = _PHOTO_CACHE.popitem(last=False)
+            _PHOTO_CACHE_BYTES = max(0, _PHOTO_CACHE_BYTES - ev_bytes)
 
     return pix
 
 
 def clear_photo_cache():
     """Очищает глобальный LRU-кэш декодированных фотографий."""
+    global _PHOTO_CACHE_BYTES
     _PHOTO_CACHE.clear()
+    _PHOTO_CACHE_BYTES = 0
 
 
 class PhotoGraphicsView(QtWidgets.QGraphicsView):
@@ -183,11 +193,12 @@ class PhotoGraphicsView(QtWidgets.QGraphicsView):
         # Плавный экспоненциальный коэффициент масштабирования с учетом чувствительности мыши
         factor = 1.15 ** (delta / 120.0)
         current_scale = self.transform().m11()
-        new_scale = current_scale * factor
-
-        # Безопасные границы зума от 0.02x до 50x
-        if 0.02 <= new_scale <= 50.0:
-            self.scale(factor, factor)
+        if current_scale <= 0:
+            return
+        new_scale = max(0.02, min(50.0, current_scale * factor))
+        eff_factor = new_scale / current_scale
+        if abs(eff_factor - 1.0) > 1e-6:
+            self.scale(eff_factor, eff_factor)
             self._is_fit_to_view = False
 
         event.accept()
@@ -341,7 +352,10 @@ class PhotoViewer(QtWidgets.QWidget):
         if hasattr(self, "btn_next"):
             self.btn_next.setIcon(get_icon("chevron-right", is_dark=is_dark, size=16))
         if hasattr(self, "btn_fit"):
-            self.btn_fit.setIcon(get_icon("cloud", is_dark=is_dark, size=16))
+            if getattr(self, "mask_enabled", False):
+                self.btn_fit.setIcon(get_icon("cloud", color="#ffffff", size=16))
+            else:
+                self.btn_fit.setIcon(get_icon("cloud", is_dark=is_dark, size=16))
         if hasattr(self, "btn_fit_view"):
             self.btn_fit_view.setIcon(get_icon("expand", is_dark=is_dark, size=16))
         if hasattr(self, "btn_orig"):
@@ -381,15 +395,18 @@ class PhotoViewer(QtWidgets.QWidget):
         self._apply_mask(user_clicked=True)
 
     def _update_mask_button_state(self):
+        is_dark = getattr(self, "is_dark_theme", True)
         if self.mask_enabled:
             self.btn_fit.setText("Маска: ВКЛ")
             self.btn_fit.setStyleSheet(
                 "background-color: #2b7a4b; color: #ffffff; font-weight: bold; border-radius: 3px; padding: 2px 8px;"
             )
+            self.btn_fit.setIcon(get_icon("cloud", color="#ffffff", size=16))
             self.btn_fit.setToolTip("Маска из облака точек включена. Нажмите для скрытия.")
         else:
             self.btn_fit.setText("Наложить маску")
             self.btn_fit.setStyleSheet("")
+            self.btn_fit.setIcon(get_icon("cloud", is_dark=is_dark, size=16))
             self.btn_fit.setToolTip("Наложить маску облака точек на фотографию (вкл. / выкл.)")
 
     def _apply_mask(self, user_clicked: bool = False):
@@ -457,16 +474,30 @@ class PhotoViewer(QtWidgets.QWidget):
 
     def _display_current_photo(self):
         if not self.photos:
+            self.lbl_placeholder_text.setText(
+                "В проекте отсутствуют фотографии для этого объекта\n(Проект загружен без фото)"
+            )
             self.stack.setCurrentWidget(self.placeholder)
             self.lbl_counter.setText("0 / 0")
             self.lbl_photo_name.setText("")
             self._update_controls()
             return
 
-        self.stack.setCurrentWidget(self.view)
         curr_p = self.photos[self.current_index]
-
         pixmap = self._load_pixmap_exif_safe(curr_p)
+        if pixmap is None or pixmap.isNull():
+            self.view.set_pixmap(None)
+            self.lbl_placeholder_text.setText(
+                f"Не удалось открыть фотографию:\n{curr_p.name}\n"
+                "(Файл повреждён или формат не поддерживается)"
+            )
+            self.stack.setCurrentWidget(self.placeholder)
+            self.lbl_counter.setText(f"{self.current_index + 1} / {len(self.photos)}")
+            self.lbl_photo_name.setText(curr_p.name)
+            self._update_controls()
+            return
+
+        self.stack.setCurrentWidget(self.view)
         self.view.set_pixmap(pixmap)
         self._apply_mask()
 

@@ -47,6 +47,8 @@ hiddenimports = [
     "packaging.version",
     "version",
     "updater",
+    "project_validator",
+    "minimap_window",
     "vision_app",
     "attribute_model",
     "point_cloud_viewer",

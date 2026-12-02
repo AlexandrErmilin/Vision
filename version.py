@@ -9,7 +9,7 @@ from pathlib import Path
 
 APP_NAME = "Vision"
 APP_DISPLAY_NAME = "Просмотрщик и редактор проектов деревьев (Vision)"
-APP_VERSION = "2.3.4"
+APP_VERSION = "2.4.0"
 
 GITHUB_OWNER = "AlexandrErmilin"
 GITHUB_REPO = "Vision"
@@ -51,5 +51,8 @@ def get_user_data_dir() -> Path:
 
 
 def is_installed_app() -> bool:
-    """Возвращает True, если приложение установлено через мастер установки (присутствует unins000.exe)."""
-    return is_frozen_app() and (get_app_base_dir() / "unins000.exe").exists()
+    """Возвращает True, если приложение установлено через мастер установки (присутствует unins*.exe)."""
+    if not is_frozen_app():
+        return False
+    base = get_app_base_dir()
+    return (base / "unins000.exe").exists() or any(base.glob("unins*.exe"))

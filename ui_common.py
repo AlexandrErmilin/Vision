@@ -122,6 +122,20 @@ QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
 QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {
     background: #2660c4;
 }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-bottom: 5px solid #edf2f4;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid #edf2f4;
+}
 
 QScrollBar:vertical {
     background: #16171d;
@@ -343,6 +357,26 @@ QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
 QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {
     background: #1864ab;
 }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-bottom: 5px solid #212529;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid #212529;
+}
+QSpinBox::up-button:hover QSpinBox::up-arrow, QDoubleSpinBox::up-button:hover QDoubleSpinBox::up-arrow {
+    border-bottom-color: #ffffff;
+}
+QSpinBox::down-button:hover QSpinBox::down-arrow, QDoubleSpinBox::down-button:hover QDoubleSpinBox::down-arrow {
+    border-top-color: #ffffff;
+}
 
 QScrollBar:vertical {
     background: #f1f3f5;
@@ -502,14 +536,20 @@ class HorizontalScrollArea(QtWidgets.QScrollArea):
                 self._install_wheel_filter_recursive(child)
 
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        """Перехватывает колесо мыши над любым дочерним виджетом панели и интуитивно прокручивает горизонтально."""
+        """Перехватывает колесо мыши над дочерними виджетами панели, не мешая активным спинбоксам/слайдерам."""
         if event.type() == QtCore.QEvent.Type.Wheel:
+            w = watched if isinstance(watched, QtWidgets.QWidget) else None
+            while w is not None and w is not self:
+                if isinstance(w, (QtWidgets.QAbstractSpinBox, QtWidgets.QSlider)) and w.hasFocus():
+                    return False
+                if isinstance(w, QtWidgets.QComboBox) and w.view() is not None and w.view().isVisible():
+                    return False
+                w = w.parentWidget()
+
             delta_y = event.angleDelta().y() or event.pixelDelta().y()
             delta_x = event.angleDelta().x() or event.pixelDelta().x()
-            # На Windows: прокрутка колеса вниз (delta_y < 0) или вправо (delta_x > 0)
-            # двигает тулбар вправо к скрытым элементам
             if abs(delta_x) > abs(delta_y):
-                delta = delta_x
+                delta = -delta_x
             else:
                 delta = -delta_y
 
@@ -525,7 +565,7 @@ class HorizontalScrollArea(QtWidgets.QScrollArea):
         delta_y = event.angleDelta().y() or event.pixelDelta().y()
         delta_x = event.angleDelta().x() or event.pixelDelta().x()
         if abs(delta_x) > abs(delta_y):
-            delta = delta_x
+            delta = -delta_x
         else:
             delta = -delta_y
 
@@ -542,13 +582,15 @@ class RussianPrefixCompleter(QtWidgets.QCompleter):
     """
     Автодополнение строго по началу строки (MatchStartsWith) без учета регистра
     и с эквивалентностью русских букв 'е' и 'ё'.
-    Исключает ложные подстановки по совпадению букв внутри слова (например 'в' -> 'Берёза повислая'
-    или 'лист' -> 'Липа мелколистная').
+    Фильтрация модели выполняется напрямую в setCompletionPrefix, чтобы показывать
+    всех равноправных кандидатов (например, и 'Берёза', и 'Бересклет' для 'бере').
     """
     def __init__(self, items=None, parent=None):
         clean_items = [str(it).strip() for it in (items or []) if str(it).strip()]
-        super().__init__(clean_items, parent)
         self._raw_items = clean_items
+        self._last_prefix = ""
+        self._model = QtCore.QStringListModel(clean_items, parent)
+        super().__init__(self._model, parent)
         self.setCaseSensitivity(QtCore.Qt.CaseSensitivity.CaseInsensitive)
         self.setFilterMode(QtCore.Qt.MatchFlag.MatchStartsWith)
         self.setCompletionMode(QtWidgets.QCompleter.CompletionMode.PopupCompletion)
@@ -572,15 +614,24 @@ class RussianPrefixCompleter(QtWidgets.QCompleter):
     def set_items(self, items):
         clean_items = [str(it).strip() for it in (items or []) if str(it).strip()]
         self._raw_items = clean_items
-        self.setModel(QtCore.QStringListModel(clean_items, self))
+        if self._last_prefix:
+            self._model.setStringList(self.find_matches(self._last_prefix))
+        else:
+            self._model.setStringList(clean_items)
+
+    def setCompletionPrefix(self, prefix: str):
+        self._last_prefix = str(prefix or "")
+        if self._last_prefix:
+            self._model.setStringList(self.find_matches(self._last_prefix))
+        else:
+            self._model.setStringList(list(self._raw_items))
+        super().setCompletionPrefix("")
+
+    def completionPrefix(self) -> str:
+        return self._last_prefix
 
     def splitPath(self, path: str):
-        if path:
-            norm_p = path.lower().replace("ё", "е")
-            for it in self._raw_items:
-                if len(it) >= len(path) and it.lower().replace("ё", "е").startswith(norm_p):
-                    return [it[:len(path)]]
-        return [path]
+        return [""]
 
 
 class EditableDropdown(QtWidgets.QComboBox):
@@ -594,6 +645,7 @@ class EditableDropdown(QtWidgets.QComboBox):
     """
     textChanged = QtCore.pyqtSignal(str)
     editingCommitted = QtCore.pyqtSignal(str)
+    editingCancelled = QtCore.pyqtSignal()
 
     def __init__(self, items=None, parent=None):
         super().__init__(parent)
@@ -612,6 +664,7 @@ class EditableDropdown(QtWidgets.QComboBox):
         if items is not None:
             self.set_items(items)
         self.currentTextChanged.connect(self._on_current_text_changed)
+        self.activated.connect(self._on_combo_activated)
 
         le = self.lineEdit()
         if le is not None:
@@ -684,6 +737,16 @@ class EditableDropdown(QtWidgets.QComboBox):
                 self._applying_edit = False
         self._hide_completer_popup()
         self.textChanged.emit(chosen)
+        self.editingCommitted.emit(chosen)
+
+    def _on_combo_activated(self, _index: int):
+        """Завершает выбор значения из раскрывающегося списка и возвращает фокус навигации."""
+        self._has_inline_selection = False
+        self._hide_completer_popup()
+        le = self.lineEdit()
+        if le is not None:
+            le.setCursorPosition(len(le.text()))
+        self.editingCommitted.emit(self.text())
 
     def _move_popup_selection(self, delta: int):
         popup = self._completer.popup() if self._completer else None
@@ -746,9 +809,13 @@ class EditableDropdown(QtWidgets.QComboBox):
         self._has_inline_selection = False
         self._applying_edit = True
         try:
-            if mods & QtCore.Qt.KeyboardModifier.ControlModifier:
-                le.cursorWordBackward(True)
-            le.backspace()
+            le.blockSignals(True)
+            try:
+                if mods & QtCore.Qt.KeyboardModifier.ControlModifier:
+                    le.cursorWordBackward(True)
+                le.backspace()
+            finally:
+                le.blockSignals(False)
         finally:
             self._applying_edit = False
         new_text = le.text()
@@ -763,7 +830,11 @@ class EditableDropdown(QtWidgets.QComboBox):
         self._has_inline_selection = False
         self._applying_edit = True
         try:
-            le.del_()
+            le.blockSignals(True)
+            try:
+                le.del_()
+            finally:
+                le.blockSignals(False)
         finally:
             self._applying_edit = False
         new_text = le.text()
@@ -790,17 +861,9 @@ class EditableDropdown(QtWidgets.QComboBox):
                     finally:
                         self._applying_edit = False
             popup.hide()
-            self._has_inline_selection = False
-            le.setCursorPosition(len(le.text()))
-            self.textChanged.emit(le.text())
-            self.editingCommitted.emit(le.text())
-            return True
-        if self._has_inline_selection or le.hasSelectedText():
-            self._has_inline_selection = False
-            le.setCursorPosition(len(le.text()))
-            self.textChanged.emit(le.text())
-            self.editingCommitted.emit(le.text())
-            return True
+        if self.view() is not None and self.view().isVisible():
+            self.hidePopup()
+        self._has_inline_selection = False
         le.setCursorPosition(len(le.text()))
         self.textChanged.emit(le.text())
         self.editingCommitted.emit(le.text())
@@ -867,24 +930,55 @@ class EditableDropdown(QtWidgets.QComboBox):
                         self._applying_edit = False
                     self.textChanged.emit(prefix)
                 return True
-            return False
+            if self.view() is not None and self.view().isVisible():
+                self.hidePopup()
+                return True
+            self._has_inline_selection = False
+            self.editingCancelled.emit()
+            return True
 
-        is_nav_or_clip = key in (
+        ru_clip_map = {
+            0x0424: QtCore.Qt.Key.Key_A, 0x0444: QtCore.Qt.Key.Key_A,
+            0x0421: QtCore.Qt.Key.Key_C, 0x0441: QtCore.Qt.Key.Key_C,
+            0x041C: QtCore.Qt.Key.Key_V, 0x043C: QtCore.Qt.Key.Key_V,
+            0x0427: QtCore.Qt.Key.Key_X, 0x0447: QtCore.Qt.Key.Key_X,
+        }
+        nv_key = event.nativeVirtualKey() if hasattr(event, "nativeVirtualKey") else 0
+        vk_clip_map = {
+            ord("A"): QtCore.Qt.Key.Key_A,
+            ord("C"): QtCore.Qt.Key.Key_C,
+            ord("V"): QtCore.Qt.Key.Key_V,
+            ord("X"): QtCore.Qt.Key.Key_X,
+        }
+        mapped_clip_key = None
+        if mods & QtCore.Qt.KeyboardModifier.ControlModifier:
+            if key in (QtCore.Qt.Key.Key_A, QtCore.Qt.Key.Key_C, QtCore.Qt.Key.Key_V, QtCore.Qt.Key.Key_X):
+                mapped_clip_key = key
+            elif key in ru_clip_map:
+                mapped_clip_key = ru_clip_map[key]
+            elif nv_key in vk_clip_map:
+                mapped_clip_key = vk_clip_map[nv_key]
+
+        is_nav = key in (
             QtCore.Qt.Key.Key_Left,
             QtCore.Qt.Key.Key_Right,
             QtCore.Qt.Key.Key_Home,
             QtCore.Qt.Key.Key_End,
-        ) or bool(
-            (mods & QtCore.Qt.KeyboardModifier.ControlModifier)
-            and key in (QtCore.Qt.Key.Key_A, QtCore.Qt.Key.Key_C, QtCore.Qt.Key.Key_V, QtCore.Qt.Key.Key_X)
         )
-        if is_nav_or_clip:
+        if is_nav or mapped_clip_key is not None:
             self._has_inline_selection = False
             if from_popup:
                 self._hide_completer_popup()
+                send_key = mapped_clip_key if mapped_clip_key is not None else key
                 QtWidgets.QApplication.sendEvent(
                     le,
-                    QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, mods, event.text()),
+                    QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, send_key, mods, "" if mapped_clip_key is not None else event.text()),
+                )
+                return True
+            if mapped_clip_key is not None and mapped_clip_key != key:
+                QtWidgets.QApplication.sendEvent(
+                    le,
+                    QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, mapped_clip_key, mods, ""),
                 )
                 return True
             return False
@@ -907,38 +1001,55 @@ class EditableDropdown(QtWidgets.QComboBox):
                 return True
         return False
 
+    @staticmethod
+    def _should_accept_shortcut_override(event) -> bool:
+        key = event.key()
+        mods = event.modifiers()
+        has_cmd = bool(
+            mods
+            & (
+                QtCore.Qt.KeyboardModifier.ControlModifier
+                | QtCore.Qt.KeyboardModifier.AltModifier
+                | QtCore.Qt.KeyboardModifier.MetaModifier
+            )
+        )
+        nav_keys = (
+            QtCore.Qt.Key.Key_Up,
+            QtCore.Qt.Key.Key_Down,
+            QtCore.Qt.Key.Key_PageUp,
+            QtCore.Qt.Key.Key_PageDown,
+            QtCore.Qt.Key.Key_Left,
+            QtCore.Qt.Key.Key_Right,
+            QtCore.Qt.Key.Key_Home,
+            QtCore.Qt.Key.Key_End,
+            QtCore.Qt.Key.Key_Backspace,
+            QtCore.Qt.Key.Key_Delete,
+            QtCore.Qt.Key.Key_Return,
+            QtCore.Qt.Key.Key_Enter,
+            QtCore.Qt.Key.Key_Escape,
+            QtCore.Qt.Key.Key_Tab,
+        )
+        return key in nav_keys or bool(event.text() and event.text().isprintable() and not has_cmd)
+
+    def event(self, event):
+        if event.type() == QtCore.QEvent.Type.ShortcutOverride:
+            if self._should_accept_shortcut_override(event):
+                event.accept()
+                return True
+        return super().event(event)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent):
+        if self._handle_key_event(event, from_popup=False):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def eventFilter(self, watched, event):
         le = self.lineEdit()
         popup = self._completer.popup() if getattr(self, "_completer", None) else None
 
         if watched in (le, popup) and event.type() == QtCore.QEvent.Type.ShortcutOverride:
-            key = event.key()
-            mods = event.modifiers()
-            has_cmd = bool(
-                mods
-                & (
-                    QtCore.Qt.KeyboardModifier.ControlModifier
-                    | QtCore.Qt.KeyboardModifier.AltModifier
-                    | QtCore.Qt.KeyboardModifier.MetaModifier
-                )
-            )
-            nav_keys = (
-                QtCore.Qt.Key.Key_Up,
-                QtCore.Qt.Key.Key_Down,
-                QtCore.Qt.Key.Key_PageUp,
-                QtCore.Qt.Key.Key_PageDown,
-                QtCore.Qt.Key.Key_Left,
-                QtCore.Qt.Key.Key_Right,
-                QtCore.Qt.Key.Key_Home,
-                QtCore.Qt.Key.Key_End,
-                QtCore.Qt.Key.Key_Backspace,
-                QtCore.Qt.Key.Key_Delete,
-                QtCore.Qt.Key.Key_Return,
-                QtCore.Qt.Key.Key_Enter,
-                QtCore.Qt.Key.Key_Escape,
-                QtCore.Qt.Key.Key_Tab,
-            )
-            if key in nav_keys or (event.text() and event.text().isprintable() and not has_cmd):
+            if self._should_accept_shortcut_override(event):
                 event.accept()
                 return True
 
@@ -958,7 +1069,13 @@ class EditableDropdown(QtWidgets.QComboBox):
                     return True
 
         if self.view() is not None and watched == self.view() and event.type() == QtCore.QEvent.Type.KeyPress:
+            key = event.key()
             mods = event.modifiers()
+            if key in (QtCore.Qt.Key.Key_Return, QtCore.Qt.Key.Key_Enter):
+                return False
+            if key == QtCore.Qt.Key.Key_Escape:
+                self.hidePopup()
+                return True
             has_cmd = bool(
                 mods
                 & (
@@ -1028,6 +1145,9 @@ class EditableDropdown(QtWidgets.QComboBox):
         self.blockSignals(False)
 
     def _on_current_text_changed(self, text: str):
+        if not self._applying_edit and not text:
+            self._has_inline_selection = False
+            self._hide_completer_popup()
         self.textChanged.emit(text)
 
     def setEditText(self, text: str):
@@ -1067,7 +1187,17 @@ class EditableComboBoxDelegate(QtWidgets.QStyledItemDelegate):
 
     def createEditor(self, parent: QtWidgets.QWidget, option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex):
         editor = EditableDropdown(self.items, parent)
-        editor.editingCommitted.connect(lambda _t="", ed=editor: (self.commitData.emit(ed), self.closeEditor.emit(ed)))
+        editor.editingCommitted.connect(
+            lambda _t="", ed=editor: (
+                self.commitData.emit(ed),
+                self.closeEditor.emit(ed, QtWidgets.QAbstractItemDelegate.EndEditHint.NoHint),
+            )
+        )
+        editor.editingCancelled.connect(
+            lambda ed=editor: self.closeEditor.emit(
+                ed, QtWidgets.QAbstractItemDelegate.EndEditHint.RevertModelCache
+            )
+        )
         return editor
 
     def setEditorData(self, editor: QtWidgets.QWidget, index: QtCore.QModelIndex):

@@ -382,7 +382,7 @@ def load_dropdown_choices(json_path: Optional[Path] = None, project_dir: Optiona
     Синхронизирует глобальные списки (COMMON_SPECIES и др.) in-place.
     """
     file_to_load = json_path
-    if file_to_load is None and project_dir is not None:
+    if file_to_load is None:
         file_to_load = find_dropdown_choices_file(project_dir)
     if file_to_load is None:
         file_to_load = DEFAULT_DROPDOWN_FILE

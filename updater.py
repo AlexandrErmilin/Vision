@@ -87,7 +87,9 @@ def parse_sha256sums(text: str) -> Dict[str, str]:
     return result
 
 
-def select_release_asset(assets: List[dict], prefer_installer: bool) -> Optional[dict]:
+def select_release_asset(
+    assets: List[dict], prefer_installer: bool, strict: bool = False
+) -> Optional[dict]:
     """Выбирает подходящий файл обновления (установщик .exe или переносимый архив .zip)."""
     installer_asset = None
     zip_asset = None
@@ -103,6 +105,8 @@ def select_release_asset(assets: List[dict], prefer_installer: bool) -> Optional
         elif _PORTABLE_ZIP_RE.match(name) and zip_asset is None:
             zip_asset = asset
 
+    if strict:
+        return installer_asset if prefer_installer else zip_asset
     if prefer_installer:
         return installer_asset or zip_asset
     return zip_asset or installer_asset
@@ -131,7 +135,9 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def parse_github_release(payload: dict, prefer_installer: bool) -> Optional[ReleaseInfo]:
+def parse_github_release(
+    payload: dict, prefer_installer: bool, strict_asset_kind: bool = False
+) -> Optional[ReleaseInfo]:
     """Преобразует JSON-ответ GitHub Releases API в структуру ReleaseInfo."""
     if not isinstance(payload, dict):
         return None
@@ -148,7 +154,7 @@ def parse_github_release(payload: dict, prefer_installer: bool) -> Optional[Rele
         return None
 
     assets = payload.get("assets") or []
-    chosen = select_release_asset(assets, prefer_installer=prefer_installer)
+    chosen = select_release_asset(assets, prefer_installer=prefer_installer, strict=strict_asset_kind)
     if chosen is None:
         return None
 
@@ -416,7 +422,11 @@ class UpdateCheckWorker(QtCore.QThread):
 
             payload = resp.json()
             prefer_installer = is_installed_app() or not is_frozen_app()
-            info = parse_github_release(payload, prefer_installer=prefer_installer)
+            info = parse_github_release(
+                payload,
+                prefer_installer=prefer_installer,
+                strict_asset_kind=is_frozen_app(),
+            )
             if info is None:
                 self.up_to_date.emit(APP_VERSION)
                 return
@@ -445,9 +455,16 @@ class UpdateDownloadWorker(QtCore.QThread):
         self.release_info = release_info
         self.dest_dir = Path(dest_dir)
         self._cancelled = False
+        self._active_resp = None
 
     def cancel(self):
         self._cancelled = True
+        resp = getattr(self, "_active_resp", None)
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def run(self):
         headers = {"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
@@ -461,47 +478,69 @@ class UpdateDownloadWorker(QtCore.QThread):
                     cs_resp = requests.get(
                         self.release_info.checksums_url, headers=headers, timeout=10
                     )
-                    if cs_resp.status_code == 200:
-                        sums = parse_sha256sums(cs_resp.text)
-                        expected_sha256 = (
-                            sums.get(self.release_info.asset_name)
-                            or sums.get(self.release_info.asset_name.lower())
+                    if cs_resp.status_code != 200:
+                        self.failed.emit(
+                            f"Не удалось получить файл контрольных сумм SHA-256 (код {cs_resp.status_code})."
                         )
-                except Exception:
-                    expected_sha256 = None
+                        return
+                    sums = parse_sha256sums(cs_resp.text)
+                    expected_sha256 = (
+                        sums.get(self.release_info.asset_name)
+                        or sums.get(self.release_info.asset_name.lower())
+                    )
+                except Exception as cs_exc:
+                    self.failed.emit(
+                        f"Не удалось проверить контрольные суммы обновления: {cs_exc}"
+                    )
+                    return
+                if not expected_sha256:
+                    self.failed.emit(
+                        f"В файле контрольных сумм отсутствует запись для {self.release_info.asset_name}."
+                    )
+                    return
 
             with requests.get(
                 self.release_info.asset_url, headers=headers, stream=True, timeout=20
             ) as resp:
-                if resp.status_code != 200:
-                    self.failed.emit(
-                        f"Не удалось скачать обновление (код ответа {resp.status_code})."
-                    )
-                    return
+                self._active_resp = resp
+                try:
+                    if resp.status_code != 200:
+                        self.failed.emit(
+                            f"Не удалось скачать обновление (код ответа {resp.status_code})."
+                        )
+                        return
 
-                total = int(
-                    resp.headers.get("Content-Length")
-                    or self.release_info.asset_size
-                    or 0
-                )
-                done = 0
-                hasher = hashlib.sha256()
+                    content_len_hdr = resp.headers.get("Content-Length")
+                    expected_content_len = int(content_len_hdr) if content_len_hdr and str(content_len_hdr).isdigit() else 0
+                    total = expected_content_len or int(self.release_info.asset_size or 0)
+                    done = 0
+                    hasher = hashlib.sha256()
 
-                with open(part_path, "wb") as f:
-                    for chunk in resp.iter_content(chunk_size=65536):
-                        if self._cancelled:
-                            break
-                        if not chunk:
-                            continue
-                        f.write(chunk)
-                        hasher.update(chunk)
-                        done += len(chunk)
-                        self.progress.emit(done, total)
+                    with open(part_path, "wb") as f:
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if self._cancelled:
+                                break
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            hasher.update(chunk)
+                            done += len(chunk)
+                            self.progress.emit(done, total)
+                finally:
+                    self._active_resp = None
 
             if self._cancelled:
                 if part_path.exists():
                     part_path.unlink(missing_ok=True)
                 self.failed.emit("Загрузка обновления отменена пользователем.")
+                return
+
+            if expected_content_len > 0 and done != expected_content_len:
+                if part_path.exists():
+                    part_path.unlink(missing_ok=True)
+                self.failed.emit(
+                    f"Загрузка файла завершилась неполностью ({done} из {expected_content_len} байт)."
+                )
                 return
 
             actual_sha256 = hasher.hexdigest().lower()
@@ -759,10 +798,14 @@ class UpdateDialog(QtWidgets.QDialog):
                 )
         except Exception as e:
             ok = False
+            if parent_win is not None and hasattr(parent_win, "_skip_close_prompt_on_restart"):
+                parent_win._skip_close_prompt_on_restart = False
             self._on_download_failed(f"Не удалось запустить установку обновления: {e}")
             return
 
         if not ok:
+            if parent_win is not None and hasattr(parent_win, "_skip_close_prompt_on_restart"):
+                parent_win._skip_close_prompt_on_restart = False
             self._on_download_failed("Не удалось запустить установку загруженного обновления.")
             return
 
