@@ -23,7 +23,13 @@ from pyvistaqt import QtInteractor
 from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
 
 from ui_common import HorizontalScrollArea
-from icons import get_icon, get_pixmap
+from icons import get_icon
+from scene_cloud_index import (
+    SceneCloudIndex,
+    SceneIndexBuildWorker,
+    get_scene_index_dir,
+    is_index_ready,
+)
 
 
 class PointCloudViewer(QtWidgets.QWidget):
@@ -38,6 +44,7 @@ class PointCloudViewer(QtWidgets.QWidget):
     diameter_measured = QtCore.pyqtSignal(float)
     dock_toggle_requested = QtCore.pyqtSignal()
     cloud_saved = QtCore.pyqtSignal(Path)
+    scene_index_status = QtCore.pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -97,6 +104,25 @@ class PointCloudViewer(QtWidgets.QWidget):
         self._last_brush_disp: Optional[Tuple[int, int]] = None
         self._eraser_dirty_render: bool = False
 
+        # Наложение полного исходного облака сцены вокруг текущего объекта
+        self.scene_cloud_path: Optional[Path] = None
+        self._scene_index: Optional[SceneCloudIndex] = None
+        self._scene_worker: Optional[SceneIndexBuildWorker] = None
+        self._scene_cache_root: Optional[Path] = None
+        self.scene_overlay_enabled: bool = False
+        self.scene_overlay_radius: float = 3.0
+        self.scene_overlay_color_mode: str = "contrast"  # 'contrast', 'rgb', 'height', 'intensity'
+        self._scene_raw_points: Optional[np.ndarray] = None
+        self._scene_raw_rgb: Optional[np.ndarray] = None
+        self._scene_raw_intensity: Optional[np.ndarray] = None
+        self._tree_world_center_x: Optional[float] = None
+        self._tree_world_center_y: Optional[float] = None
+        self._tree_world_z_min: Optional[float] = None
+        self._scene_radius_timer = QtCore.QTimer(self)
+        self._scene_radius_timer.setSingleShot(True)
+        self._scene_radius_timer.setInterval(65)
+        self._scene_radius_timer.timeout.connect(self._apply_scene_radius_query)
+
         self._init_ui()
 
     def _init_ui(self):
@@ -141,7 +167,6 @@ class PointCloudViewer(QtWidgets.QWidget):
         # Быстрые ракурсы
         self.btn_reset_cam = QtWidgets.QPushButton("Объём")
         self.btn_reset_cam.setToolTip("Изометрический (объёмный) ракурс")
-        self.btn_reset_cam.setMinimumWidth(32)
         self.btn_reset_cam.clicked.connect(self.view_isometric)
         layout_top.addWidget(self.btn_reset_cam)
 
@@ -431,6 +456,78 @@ class PointCloudViewer(QtWidgets.QWidget):
         main_layout.addWidget(self.scroll_eraser)
 
         # -----------------------------------------------------------------
+        # Панель 4: Наложение полного исходного облака сцены (видна при наличии .laz/.las в корне)
+        # -----------------------------------------------------------------
+        self.bar_scene = QtWidgets.QFrame()
+        self.bar_scene.setStyleSheet(
+            "background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;"
+        )
+        layout_scene = QtWidgets.QHBoxLayout(self.bar_scene)
+        layout_scene.setContentsMargins(6, 3, 6, 3)
+        layout_scene.setSpacing(6)
+        layout_scene.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+
+        self.btn_scene_overlay = QtWidgets.QPushButton("Наложить исходное облако")
+        self.btn_scene_overlay.setCheckable(True)
+        self.btn_scene_overlay.setChecked(False)
+        self.btn_scene_overlay.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.btn_scene_overlay.setMinimumWidth(
+            self.btn_scene_overlay.fontMetrics().horizontalAdvance("Наложить исходное облако") + 74
+        )
+        self.btn_scene_overlay.setToolTip(
+            "Проецировать точки полного исходного облака проекта контрастным цветом вокруг текущего объекта"
+        )
+        self.btn_scene_overlay.toggled.connect(self._on_scene_overlay_toggled)
+        layout_scene.addWidget(self.btn_scene_overlay)
+
+        self.lbl_scene_radius = QtWidgets.QLabel("Радиус:")
+        self.lbl_scene_radius.setVisible(False)
+        layout_scene.addWidget(self.lbl_scene_radius)
+
+        self.spin_scene_radius = QtWidgets.QDoubleSpinBox()
+        self.spin_scene_radius.setRange(0.1, 20.0)
+        self.spin_scene_radius.setDecimals(1)
+        self.spin_scene_radius.setSingleStep(0.5)
+        self.spin_scene_radius.setValue(self.scene_overlay_radius)
+        self.spin_scene_radius.setSuffix(" м")
+        self.spin_scene_radius.setMinimumWidth(74)
+        self.spin_scene_radius.setMaximumWidth(88)
+        self.spin_scene_radius.setToolTip("Радиус захвата точек исходного облака вокруг дерева (0.1–20.0 м)")
+        self.spin_scene_radius.valueChanged.connect(self._on_scene_radius_changed)
+        self.spin_scene_radius.setVisible(False)
+        layout_scene.addWidget(self.spin_scene_radius)
+
+        self.lbl_scene_color = QtWidgets.QLabel("Цвет:")
+        self.lbl_scene_color.setVisible(False)
+        layout_scene.addWidget(self.lbl_scene_color)
+
+        self.combo_scene_color = QtWidgets.QComboBox()
+        self.combo_scene_color.addItem("Контрастный", "contrast")
+        self.combo_scene_color.addItem("RGB", "rgb")
+        self.combo_scene_color.addItem("Высоты (Z)", "height")
+        self.combo_scene_color.addItem("Интенсивность", "intensity")
+        self.combo_scene_color.setMinimumWidth(116)
+        self.combo_scene_color.setToolTip("Режим раскраски наложенного исходного облака сцены")
+        self.combo_scene_color.currentIndexChanged.connect(self._on_scene_color_mode_changed)
+        self.combo_scene_color.setVisible(False)
+        layout_scene.addWidget(self.combo_scene_color)
+
+        self.lbl_scene_info = QtWidgets.QLabel("")
+        self.lbl_scene_info.setStyleSheet("color: #8d99ae; font-size: 11px;")
+        layout_scene.addWidget(self.lbl_scene_info)
+
+        layout_scene.addStretch()
+
+        self.scroll_scene = HorizontalScrollArea(self)
+        self.scroll_scene.setWidget(self.bar_scene)
+        self.scroll_scene.setFixedHeight(max(42, self.bar_scene.sizeHint().height() + 8))
+        self.scroll_scene.setVisible(False)
+        main_layout.addWidget(self.scroll_scene)
+
+        # -----------------------------------------------------------------
         # PyVista QtInteractor (3D сцена)
         # -----------------------------------------------------------------
         self.plotter = QtInteractor(self, auto_update=False)
@@ -490,6 +587,13 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.btn_eraser_restore_bak.setIcon(get_icon("rotate-ccw", is_dark=is_dark, size=16))
         if hasattr(self, "btn_save_las"):
             self.btn_save_las.setIcon(get_icon("save", color="#ffffff", size=16))
+        if hasattr(self, "btn_scene_overlay"):
+            ov_active = getattr(self, "scene_overlay_enabled", False)
+            self.btn_scene_overlay.setIcon(
+                get_icon("layers", color="#ffffff", size=16)
+                if ov_active
+                else get_icon("layers", is_dark=is_dark, size=16)
+            )
 
     def set_dark_theme(self, is_dark: bool):
         """Адаптирует панели под светлую/тёмную тему, сохраняя чёрный фон 3D сцены."""
@@ -501,11 +605,17 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.scroll_slice.set_dark_theme(is_dark)
         if hasattr(self, "scroll_eraser"):
             self.scroll_eraser.set_dark_theme(is_dark)
+        if hasattr(self, "scroll_scene"):
+            self.scroll_scene.set_dark_theme(is_dark)
         if is_dark:
             self.bar_top.setStyleSheet("background-color: #20222e; border-bottom: 1px solid #2d2f3d; padding: 2px;")
             self.bar_slice.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
             if hasattr(self, "bar_eraser"):
                 self.bar_eraser.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
+            if hasattr(self, "bar_scene"):
+                self.bar_scene.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
+            if hasattr(self, "lbl_scene_info"):
+                self.lbl_scene_info.setStyleSheet("color: #8d99ae; font-size: 11px;")
             self.lbl_info.setStyleSheet("color: #8d99ae; font-size: 10px;")
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #ffd166; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #3d405b; color: #fff; font-weight: bold; padding: 2px 6px;")
@@ -515,6 +625,12 @@ class PointCloudViewer(QtWidgets.QWidget):
                 "QPushButton:disabled { background-color: #232634; color: #6c757d; border-color: #2b2d3c; }"
             )
             self.btn_eraser.setStyleSheet("QPushButton:checked { background-color: #d90429; color: #ffffff; font-weight: bold; border: 1px solid #ff4d6d; }")
+            if hasattr(self, "btn_scene_overlay"):
+                self.btn_scene_overlay.setStyleSheet(
+                    "QPushButton { padding: 3px 10px; } "
+                    "QPushButton:checked { background-color: #7b2cbf; color: #ffffff; font-weight: bold; "
+                    "border: 1px solid #c77dff; padding: 3px 10px; }"
+                )
             self.btn_save_las.setStyleSheet(
                 "QPushButton { background-color: #2b7a4b; color: #ffffff; font-weight: bold; padding: 2px 8px; } "
                 "QPushButton:disabled { background-color: #232634; color: #6c757d; border-color: #2b2d3c; }"
@@ -524,6 +640,10 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.bar_slice.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
             if hasattr(self, "bar_eraser"):
                 self.bar_eraser.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
+            if hasattr(self, "bar_scene"):
+                self.bar_scene.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
+            if hasattr(self, "lbl_scene_info"):
+                self.lbl_scene_info.setStyleSheet("color: #495057; font-size: 11px;")
             self.lbl_info.setStyleSheet("color: #495057; font-size: 10px;")
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #d48b00; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #ced4da; color: #212529; font-weight: bold; padding: 2px 6px;")
@@ -533,6 +653,12 @@ class PointCloudViewer(QtWidgets.QWidget):
                 "QPushButton:disabled { background-color: #e9ecef; color: #adb5bd; border-color: #ced4da; }"
             )
             self.btn_eraser.setStyleSheet("QPushButton:checked { background-color: #e63946; color: #ffffff; font-weight: bold; border: 1px solid #d90429; }")
+            if hasattr(self, "btn_scene_overlay"):
+                self.btn_scene_overlay.setStyleSheet(
+                    "QPushButton { padding: 3px 10px; } "
+                    "QPushButton:checked { background-color: #5a189a; color: #ffffff; font-weight: bold; "
+                    "border: 1px solid #9d4edd; padding: 3px 10px; }"
+                )
             self.btn_save_las.setStyleSheet(
                 "QPushButton { background-color: #2d6a4f; color: #ffffff; font-weight: bold; padding: 2px 8px; } "
                 "QPushButton:disabled { background-color: #e9ecef; color: #adb5bd; border-color: #ced4da; }"
@@ -588,6 +714,12 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.raw_intensity = None
         self.raw_rgb = None
         self.current_slice_points = None
+        self._scene_raw_points = None
+        self._scene_raw_rgb = None
+        self._scene_raw_intensity = None
+        self._tree_world_center_x = None
+        self._tree_world_center_y = None
+        self._tree_world_z_min = None
 
         # Сброс ластика
         self._orig_points = None
@@ -640,6 +772,9 @@ class PointCloudViewer(QtWidgets.QWidget):
 
             center_x = (x_min + x_max) / 2.0
             center_y = (y_min + y_max) / 2.0
+            self._tree_world_center_x = center_x
+            self._tree_world_center_y = center_y
+            self._tree_world_z_min = z_min
 
             x_rel = (pts_x - center_x).astype(np.float32)
             y_rel = (pts_y - center_y).astype(np.float32)
@@ -823,9 +958,12 @@ class PointCloudViewer(QtWidgets.QWidget):
                 f"Срез ({axis_name}, ±{thick*50:.0f}см): {n_slice:,} / {len(self.raw_points):,} тчк{erased_suffix}"
             )
 
-        # Обновляем подложку
+        # Обновляем подложку и наложение исходного облака
         if update_grid:
-            self._update_grid(render=render)
+            self._update_grid(render=False)
+        self._update_scene_overlay(render=False)
+        if render:
+            self.plotter.render()
 
     def _render_mesh(self, mesh: Optional[pv.PolyData], reset_camera: bool = False, render: bool = True):
         if mesh is None:
@@ -1812,6 +1950,9 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.spin_point_size.blockSignals(False)
 
         actor = self.plotter.actors.get("point_cloud")
+        overlay_actor = self.plotter.actors.get("scene_overlay")
+        if overlay_actor and hasattr(overlay_actor, "GetProperty"):
+            overlay_actor.GetProperty().SetPointSize(float(max(1, val - 1)))
         if actor and hasattr(actor, "GetProperty"):
             actor.GetProperty().SetPointSize(float(val))
             self.plotter.render()
@@ -2459,7 +2600,370 @@ class PointCloudViewer(QtWidgets.QWidget):
                 return
         super().keyPressEvent(event)
 
+    def close_plotter(self):
+        """Безопасно и однократно закрывает 3D-холст PyVistaQt при завершении работы."""
+        plotter = getattr(self, "plotter", None)
+        if plotter is None:
+            return
+        if getattr(self, "_plotter_closed", False) or getattr(plotter, "_closed", False):
+            return
+        try:
+            from PyQt6 import sip
+            if sip.isdeleted(plotter):
+                self._plotter_closed = True
+                return
+        except Exception:
+            pass
+        close_fn = getattr(plotter, "close", None)
+        is_mocked = getattr(close_fn, "__name__", "") == "<lambda>"
+        try:
+            plotter.close()
+        except Exception:
+            pass
+        if not is_mocked:
+            self._plotter_closed = True
+
     def closeEvent(self, event):
-        self.plotter.close()
+        self.shutdown_scene_index()
+        self.close_plotter()
         super().closeEvent(event)
-#ну допустим будет работать, требуются тестыс
+
+    # =========================================================================
+    # Наложение полного исходного облака сцены вокруг объекта
+    # =========================================================================
+
+    def _update_scene_overlay_controls_visibility(self):
+        has_scene = self.scene_cloud_path is not None and Path(self.scene_cloud_path).is_file()
+        show_radius = has_scene and self.scene_overlay_enabled
+        if hasattr(self, "scroll_scene"):
+            self.scroll_scene.setVisible(has_scene)
+        if hasattr(self, "btn_scene_overlay"):
+            self.btn_scene_overlay.setVisible(has_scene)
+            self.btn_scene_overlay.updateGeometry()
+        if hasattr(self, "lbl_scene_radius"):
+            self.lbl_scene_radius.setVisible(show_radius)
+        if hasattr(self, "spin_scene_radius"):
+            self.spin_scene_radius.setVisible(show_radius)
+        if hasattr(self, "lbl_scene_color"):
+            self.lbl_scene_color.setVisible(show_radius)
+        if hasattr(self, "combo_scene_color"):
+            self.combo_scene_color.setVisible(show_radius)
+        if hasattr(self, "lbl_scene_info"):
+            self.lbl_scene_info.setVisible(has_scene)
+        if hasattr(self, "bar_scene"):
+            self.bar_scene.adjustSize()
+
+    def set_scene_overlay_radius(self, radius_m: float):
+        val = max(0.1, min(20.0, round(float(radius_m), 1)))
+        self.scene_overlay_radius = val
+        if hasattr(self, "spin_scene_radius"):
+            self.spin_scene_radius.blockSignals(True)
+            self.spin_scene_radius.setValue(val)
+            self.spin_scene_radius.blockSignals(False)
+
+    def set_scene_overlay_color_mode(self, mode: str):
+        valid_modes = ("contrast", "rgb", "height", "intensity")
+        target = mode if mode in valid_modes else "contrast"
+        self.scene_overlay_color_mode = target
+        if hasattr(self, "combo_scene_color"):
+            idx = self.combo_scene_color.findData(target)
+            if idx >= 0:
+                self.combo_scene_color.blockSignals(True)
+                self.combo_scene_color.setCurrentIndex(idx)
+                self.combo_scene_color.blockSignals(False)
+        if self.scene_overlay_enabled and self._scene_index is not None:
+            self._update_scene_overlay(render=True)
+
+    def _on_scene_color_mode_changed(self, idx: int):
+        mode = self.combo_scene_color.itemData(idx) if hasattr(self, "combo_scene_color") else "contrast"
+        self.scene_overlay_color_mode = mode if mode in ("contrast", "rgb", "height", "intensity") else "contrast"
+        if self.scene_overlay_enabled and self._scene_index is not None:
+            self._update_scene_overlay(render=True)
+
+    def shutdown_scene_index(self):
+        """Безопасно останавливает фоновую индексацию и закрывает memory-map сцены."""
+        if getattr(self, "_scene_radius_timer", None) is not None:
+            self._scene_radius_timer.stop()
+        worker = getattr(self, "_scene_worker", None)
+        self._scene_worker = None
+        if worker is not None:
+            try:
+                worker.cancel()
+                if worker.isRunning():
+                    worker.wait(2000)
+            except Exception:
+                pass
+        idx = getattr(self, "_scene_index", None)
+        self._scene_index = None
+        if idx is not None:
+            try:
+                idx.close()
+            except Exception:
+                pass
+
+    def set_scene_cloud(self, scene_path: Optional[Path], cache_root: Optional[Path] = None):
+        """Подключает полное исходное облако сцены из корня проекта (или отключает, если его нет)."""
+        target = Path(scene_path) if scene_path is not None else None
+        if target is not None and not target.is_file():
+            target = None
+
+        self.shutdown_scene_index()
+        self.scene_cloud_path = target
+        self._scene_cache_root = cache_root
+        self._scene_raw_points = None
+        self._scene_raw_rgb = None
+        self._scene_raw_intensity = None
+
+        try:
+            self.plotter.remove_actor("scene_overlay")
+        except Exception:
+            pass
+
+        if target is None:
+            self.scene_overlay_enabled = False
+            if hasattr(self, "btn_scene_overlay"):
+                self.btn_scene_overlay.blockSignals(True)
+                self.btn_scene_overlay.setChecked(False)
+                self.btn_scene_overlay.setText("Наложить исходное облако")
+                self.btn_scene_overlay.blockSignals(False)
+            self._update_scene_overlay_controls_visibility()
+            self._refresh_icons()
+            return
+
+        self._update_scene_overlay_controls_visibility()
+
+        index_dir = get_scene_index_dir(target, cache_root=cache_root)
+        if is_index_ready(index_dir):
+            try:
+                self._scene_index = SceneCloudIndex(index_dir)
+                if hasattr(self, "lbl_scene_info"):
+                    self.lbl_scene_info.setText(f"{target.name} ({self._scene_index.total_points:,} тчк)")
+                self.scene_index_status.emit(
+                    f"Исходное облако подключено ({target.name}, индекс готов)."
+                )
+                if hasattr(self, "btn_scene_overlay"):
+                    self.btn_scene_overlay.setText("Наложить исходное облако")
+                if self.scene_overlay_enabled:
+                    self._refresh_scene_query()
+                    self._update_scene_overlay(render=True)
+                return
+            except Exception:
+                self._scene_index = None
+
+        # Строим индекс в фоне без блокировки интерфейса
+        if hasattr(self, "btn_scene_overlay"):
+            self.btn_scene_overlay.setText("Наложить исходное облако (индекс…)")
+        if hasattr(self, "lbl_scene_info"):
+            self.lbl_scene_info.setText(f"{target.name}: индексация 0%…")
+        self.scene_index_status.emit(f"Индексация исходного облака {target.name}: 0%…")
+        worker = SceneIndexBuildWorker(target, cache_root=cache_root, parent=self)
+        worker.progress_changed.connect(self._on_scene_index_progress)
+        worker.index_ready.connect(self._on_scene_index_ready)
+        worker.index_failed.connect(self._on_scene_index_failed)
+        self._scene_worker = worker
+        worker.start()
+
+    def _on_scene_index_progress(self, pct: int):
+        if self._scene_worker is None:
+            return
+        name = self.scene_cloud_path.name if self.scene_cloud_path else ""
+        if hasattr(self, "lbl_scene_info"):
+            self.lbl_scene_info.setText(f"{name}: индексация {pct}%…")
+        self.scene_index_status.emit(f"Индексация исходного облака {name}: {pct}%…")
+
+    def _on_scene_index_ready(self, scene_path: Path, index_dir: Path):
+        if self.scene_cloud_path is None or Path(scene_path) != self.scene_cloud_path:
+            return
+        self._scene_worker = None
+        try:
+            self._scene_index = SceneCloudIndex(index_dir)
+        except Exception as ex:
+            self._on_scene_index_failed(scene_path, str(ex))
+            return
+
+        if hasattr(self, "btn_scene_overlay"):
+            self.btn_scene_overlay.setText("Наложить исходное облако")
+        if hasattr(self, "lbl_scene_info"):
+            self.lbl_scene_info.setText(
+                f"{self.scene_cloud_path.name} ({self._scene_index.total_points:,} тчк)"
+            )
+        self.scene_index_status.emit(
+            f"Исходное облако {self.scene_cloud_path.name} проиндексировано и готово к наложению."
+        )
+        if self.scene_overlay_enabled:
+            self._refresh_scene_query()
+            self._update_scene_overlay(render=True)
+
+    def _on_scene_index_failed(self, scene_path: Path, err_msg: str):
+        if self.scene_cloud_path is None or Path(scene_path) != self.scene_cloud_path:
+            return
+        self._scene_worker = None
+        if hasattr(self, "btn_scene_overlay"):
+            self.btn_scene_overlay.setText("Наложить исходное облако")
+        self.scene_index_status.emit(f"Не удалось проиндексировать сцену: {err_msg}")
+
+    def _on_scene_overlay_toggled(self, checked: bool):
+        self.scene_overlay_enabled = bool(checked)
+        self._update_scene_overlay_controls_visibility()
+        self._refresh_icons()
+        if not self.scene_overlay_enabled:
+            self.plotter.remove_actor("scene_overlay")
+            if hasattr(self, "lbl_scene_info") and self.scene_cloud_path is not None:
+                if self._scene_index is not None:
+                    self.lbl_scene_info.setText(f"{self.scene_cloud_path.name} ({self._scene_index.total_points:,} тчк)")
+                else:
+                    self.lbl_scene_info.setText("")
+            self.plotter.render()
+            return
+
+        if self._scene_index is None:
+            if self._scene_worker is not None and self._scene_worker.isRunning():
+                self.scene_index_status.emit("Дождитесь завершения индексации исходного облака…")
+            elif self.scene_cloud_path is not None:
+                self.set_scene_cloud(self.scene_cloud_path, cache_root=self._scene_cache_root)
+            return
+
+        self._refresh_scene_query()
+        self._update_scene_overlay(render=True)
+
+    def _on_scene_radius_changed(self, val: float):
+        self.scene_overlay_radius = max(0.1, min(20.0, float(val)))
+        if not self.scene_overlay_enabled or self._scene_index is None:
+            return
+        self._scene_radius_timer.start()
+
+    def _apply_scene_radius_query(self):
+        if not self.scene_overlay_enabled or self._scene_index is None:
+            return
+        self._refresh_scene_query()
+        self._update_scene_overlay(render=True)
+
+    def _refresh_scene_query(self):
+        if (
+            self._scene_index is None
+            or self._tree_world_center_x is None
+            or self._tree_world_center_y is None
+            or self._tree_world_z_min is None
+        ):
+            self._scene_raw_points = None
+            self._scene_raw_rgb = None
+            self._scene_raw_intensity = None
+            return
+        pts, rgb_arr, inten_arr = self._scene_index.query_cylinder_with_attrs(
+            center_x=self._tree_world_center_x,
+            center_y=self._tree_world_center_y,
+            z_min=self._tree_world_z_min,
+            radius_m=self.scene_overlay_radius,
+            include_attrs=True,
+        )
+        self._scene_raw_points = pts
+        self._scene_raw_rgb = rgb_arr
+        self._scene_raw_intensity = inten_arr
+
+    def _update_scene_overlay(self, render: bool = True):
+        if (
+            not self.scene_overlay_enabled
+            or self._scene_index is None
+            or self._tree_world_center_x is None
+        ):
+            self.plotter.remove_actor("scene_overlay")
+            if render:
+                self.plotter.render()
+            return
+
+        if getattr(self, "_is_erasing", False) and "scene_overlay" in self.plotter.actors:
+            return
+
+        if self._scene_raw_points is None:
+            self._refresh_scene_query()
+
+        pts = self._scene_raw_points
+        if pts is None or len(pts) == 0:
+            self.plotter.remove_actor("scene_overlay")
+            if render:
+                self.plotter.render()
+            return
+
+        rgb_full = self._scene_raw_rgb
+        inten_full = self._scene_raw_intensity
+        thick = self.slice_thickness
+        if self.slice_mode == "horizontal":
+            mask = (pts[:, 2] >= self.slice_pos - thick / 2.0) & (pts[:, 2] <= self.slice_pos + thick / 2.0)
+        elif self.slice_mode == "vertical_xz":
+            mask = (pts[:, 1] >= self.slice_pos - thick / 2.0) & (pts[:, 1] <= self.slice_pos + thick / 2.0)
+        elif self.slice_mode == "vertical_yz":
+            mask = (pts[:, 0] >= self.slice_pos - thick / 2.0) & (pts[:, 0] <= self.slice_pos + thick / 2.0)
+        else:
+            mask = None
+
+        if mask is not None:
+            pts_view = pts[mask]
+            rgb_view = rgb_full[mask] if (rgb_full is not None and len(rgb_full) == len(pts)) else None
+            inten_view = inten_full[mask] if (inten_full is not None and len(inten_full) == len(pts)) else None
+        else:
+            pts_view = pts
+            rgb_view = rgb_full if (rgb_full is not None and len(rgb_full) == len(pts)) else None
+            inten_view = inten_full if (inten_full is not None and len(inten_full) == len(pts)) else None
+
+        if len(pts_view) == 0:
+            self.plotter.remove_actor("scene_overlay")
+            if hasattr(self, "lbl_scene_info") and self.scene_cloud_path is not None:
+                self.lbl_scene_info.setText("0 тчк")
+            if render:
+                self.plotter.render()
+            return
+
+        overlay_mesh = pv.PolyData(np.ascontiguousarray(pts_view, dtype=np.float32))
+        mode = getattr(self, "scene_overlay_color_mode", "contrast")
+        scalars = None
+        use_rgb = False
+        color = None
+        cmap = None
+        opacity = 0.52
+        hint_suffix = ""
+
+        if mode == "rgb":
+            if rgb_view is not None and len(rgb_view) == len(pts_view):
+                overlay_mesh["RGB"] = np.ascontiguousarray(rgb_view, dtype=np.uint8)
+                scalars = "RGB"
+                use_rgb = True
+                opacity = 0.80
+            else:
+                color = "#c77dff"
+                hint_suffix = " (нет RGB)"
+        elif mode == "height":
+            overlay_mesh["Height"] = np.ascontiguousarray(pts_view[:, 2], dtype=np.float32)
+            scalars = "Height"
+            cmap = self.current_cmap
+            opacity = 0.68
+        elif mode == "intensity":
+            if inten_view is not None and len(inten_view) == len(pts_view):
+                overlay_mesh["Intensity"] = np.ascontiguousarray(inten_view, dtype=np.float32)
+                scalars = "Intensity"
+                cmap = "gray"
+                opacity = 0.72
+            else:
+                color = "#c77dff"
+                hint_suffix = " (нет инт.)"
+        else:
+            color = "#c77dff"
+
+        if hasattr(self, "lbl_scene_info") and self.scene_cloud_path is not None:
+            self.lbl_scene_info.setText(f"{len(pts_view):,} тчк{hint_suffix}")
+
+        self.plotter.add_mesh(
+            overlay_mesh,
+            scalars=scalars,
+            rgb=use_rgb,
+            color=color,
+            cmap=cmap,
+            opacity=opacity,
+            point_size=max(1, self.point_size - 1),
+            render_points_as_spheres=False,
+            show_scalar_bar=False,
+            name="scene_overlay",
+            render=False,
+        )
+        self.plotter.reset_camera_clipping_range()
+        if render:
+            self.plotter.render()

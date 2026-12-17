@@ -352,10 +352,25 @@ def validate_project(
                 )
             )
 
-    # Поиск неучтённых облаков .las/.laz на диске
+    # Поиск неучтённых облаков .las/.laz на диске (исключая исходную сцену проекта в корне)
+    scene_resolved = None
+    scene_path = getattr(project_manager, "scene_cloud_path", None)
+    if scene_path is not None:
+        try:
+            scene_resolved = scene_path.resolve()
+        except Exception:
+            scene_resolved = scene_path
+
     for key, las_p in sorted(project_manager.las_index.items(), key=lambda kv: str(kv[1])):
         if "." not in key:
             continue
+        if scene_resolved is not None:
+            try:
+                if las_p.resolve() == scene_resolved:
+                    continue
+            except Exception:
+                if las_p == scene_path:
+                    continue
         if las_p.name.lower() not in seen_filenames_lower:
             try:
                 rel = las_p.relative_to(project_dir).as_posix()

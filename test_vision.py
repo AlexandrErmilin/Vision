@@ -119,7 +119,7 @@ def run_vision_tests():
         assert dm.df.iloc[0]['Species'] == 'Вяз'
         assert 'geometry' in dm.df.columns
         assert dm.df.iloc[0]['geometry'] == 'POINT(1 2)'
-        dm.df.drop(columns=['geometry'], inplace=True)
+        dm.df = dm.df.drop(columns=['geometry'])
         print("[Pass] ProjectDataManager.sync_from_dataframe geometry retention verified.")
 
         model = TreeTableModel(dm.df)
@@ -685,10 +685,10 @@ def run_vision_tests():
         win.act_reset_layout.trigger()
         print("[Pass] Dynamic eraser UI visibility and reset docks menu action verified.")
 
-        # 9. Test All 8 classes in CLASS_CONFIG resolve their LifeForm names accurately
-        print("\n--- Testing 8 Classes LifeForm Resolution ---")
+        # 9. Test All 9 classes in CLASS_CONFIG resolve their LifeForm names accurately
+        print("\n--- Testing 9 Classes LifeForm Resolution ---")
         from attribute_model import get_lifeform_name_for_filename, CLASS_CONFIG
-        expected_classes = ['t', 'b', 'a', 'g', 'f', 'm', 'h', 'v']
+        expected_classes = ['t', 'b', 'a', 'g', 'f', 'm', 'h', 'v', 'p']
         for cls_code in expected_classes:
             assert cls_code in CLASS_CONFIG, f"Class {cls_code} missing in CLASS_CONFIG"
             expected_name = CLASS_CONFIG[cls_code]['name']
@@ -698,7 +698,7 @@ def run_vision_tests():
             sample_path = f"photos/{cls_code}/001.jpg"
             resolved_p = get_lifeform_name_for_filename(sample_path)
             assert resolved_p == expected_name, f"For {sample_path}: expected '{expected_name}', got '{resolved_p}'"
-        print("[Pass] All 8 classes correctly resolve their LifeForm names.")
+        print("[Pass] All 9 classes correctly resolve their LifeForm names.")
 
         # 10. Test Bracket shortcuts [ and ]
         print("\n--- Testing Bracket Shortcuts [ and ] ---")
@@ -2074,7 +2074,7 @@ def run_vision_tests():
         assert win.photo_view.btn_fit.text() in ("Наложить маску", "Маска: ВКЛ")
 
         guide_dlg = UserGuideDialog(win, is_dark=True)
-        assert guide_dlg.toc_list.count() == 12
+        assert guide_dlg.toc_list.count() == 16
         html_doc = guide_dlg.browser.toHtml()
         assert "Назначение клавиш" in html_doc and "Заранее заданные настройки" in html_doc
         assert "Биндинг" not in html_doc and "пресет" not in html_doc.lower()
@@ -2082,6 +2082,12 @@ def run_vision_tests():
         assert guide_dlg.toc_list.currentRow() == 5
         guide_dlg.search_edit.setText("ластик")
         guide_dlg._find_next()
+        assert "из" in guide_dlg.lbl_search_status.text()
+        guide_dlg._find_prev()
+        assert guide_dlg.lbl_search_status.text()
+        guide_dlg.search_edit.setText("несуществующееслово12345")
+        guide_dlg._find_next()
+        assert guide_dlg.lbl_search_status.text() == "Не найдено"
         guide_dlg.close()
 
         guide_light = UserGuideDialog(win, is_dark=False)
@@ -2146,13 +2152,13 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.4.1, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.5.0, Auto-Updater & Launcher ---")
         import time
         import zipfile
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.4.1"
+        assert ver_mod.APP_VERSION == "2.5.0"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()
@@ -2434,7 +2440,7 @@ def run_vision_tests():
                     raise PermissionError("Simulated lock during phase 2 and rollback")
                 return orig_move(src, dst)
             am_mod.shutil.move = _failing_move
-            ok_rb, msg_rb = dm_atom.renumber_all_objects()
+            ok_rb, msg_rb = dm_atom.change_object_class(0, "a")
             assert ok_rb is False and "_tmp_ren_" in msg_rb, f"Expected _tmp_ren_ preservation notice, got: {msg_rb}"
             preserved_tmp = list(sec26_proj.glob("_tmp_ren_*"))
             assert len(preserved_tmp) == 1 and any(preserved_tmp[0].rglob("*")), "Non-empty _tmp_ren_ must NOT be deleted on failed rollback!"
@@ -2899,8 +2905,8 @@ def run_vision_tests():
 
         print("[Pass] Section 28 Keyboard-First UX, Focus Return, ё/е Completer, CSV, Debounce & Undo Polarity verified.")
 
-        # --- Section 29: Version 2.4.1 GUI Deduplication & 12-Chapter User Guide ---
-        print("\n--- Testing Section 29: Version 2.4.1 GUI Deduplication & 12-Chapter Help ---")
+        # --- Section 29: Version 2.4.1 GUI Deduplication & 16-Chapter User Guide ---
+        print("\n--- Testing Section 29: Version 2.4.1 GUI Deduplication & 16-Chapter Help ---")
         menu_titles = [act.text().replace("&", "") for act in win.menuBar().actions() if act.menu() is not None]
         assert menu_titles == ["Файл", "Вид", "Справка"], f"Unexpected menubar titles: {menu_titles}"
 
@@ -2935,30 +2941,798 @@ def run_vision_tests():
         assert win.point_cloud_view.btn_eraser_restore_bak.text() == "Вернуть исходное"
         assert win.point_cloud_view.btn_eraser_reset.isEnabled() is False
 
-        # Expanded 12-chapter UserGuideDialog
+        # Expanded 16-chapter UserGuideDialog
+        import re as _re
         from vision_app import UserGuideDialog
         guide_dlg = UserGuideDialog(win, is_dark=True)
         chapters = guide_dlg._chapters()
-        assert len(chapters) == 12, f"Expected 12 help chapters, got {len(chapters)}"
-        assert guide_dlg.toc_list.count() == 12
-        assert [c[0] for c in chapters] == [f"sec{i}" for i in range(1, 13)]
+        assert len(chapters) == 16, f"Expected 16 help chapters, got {len(chapters)}"
+        assert guide_dlg.toc_list.count() == 16
+        expected_anchors = [f"sec{i}" for i in range(1, 17)]
+        assert [c[0] for c in chapters] == expected_anchors
+        valid_anchors = set(expected_anchors)
+        for ch_anchor, _ch_title, ch_html in chapters:
+            for linked in _re.findall(r'href=["\']#([^"\']+)["\']', ch_html):
+                assert linked in valid_anchors, f"Broken internal link #{linked} in {ch_anchor}"
         full_help_lower = guide_dlg.browser.toPlainText().lower()
-        for bad_term in ("биндинг", "пресет", "валидатор", "хоткей", "тулбар"):
+        for bad_term in (
+            "биндинг", "пресет", "валидатор", "хоткей", "тулбар",
+            "тайл", "оверлей", "бэкап", "драг", "дефолт",
+            "зум", "фича", "баг", "скролл", "попап", "воркфлоу",
+        ):
             assert bad_term not in full_help_lower, f"Unexpected anglicism in help: {bad_term}"
+        for required_topic in (
+            "объединить", "наложить исходное облако", "geotiff", "mbtiles",
+            "спутник (esri)", ".vision_merged_backup_", "scene_index",
+            "типовые сценарии", "частые вопросы", "vision.log",
+            "замечания", "имя + порода",
+        ):
+            assert required_topic in full_help_lower, f"Missing expected help topic: {required_topic}"
         guide_dlg.show_section("sec10")
         assert guide_dlg.toc_list.currentRow() == 9
+        guide_dlg._on_anchor_clicked(QtCore.QUrl("#sec13"))
+        assert guide_dlg.toc_list.currentRow() == 12
         guide_dlg.search_edit.setText("мини-карты")
         guide_dlg._find_next()
         assert "мини-карты" in full_help_lower
+        assert "из" in guide_dlg.lbl_search_status.text()
         guide_dlg.close()
-        print("[Pass] Section 29 GUI Deduplication & 12-Chapter UserGuideDialog verified.")
+        print("[Pass] Section 29 GUI Deduplication & 16-Chapter UserGuideDialog verified.")
+
+        # --- Section 30: "Часть" (p/) Section Move, Filtering & Validation ---
+        print("\n--- Testing Section 30: 'Часть' (p/) Section ---")
+        part_proj = test_dir / "part_proj"
+        (part_proj / "t").mkdir(parents=True, exist_ok=True)
+        (part_proj / "photos" / "t").mkdir(parents=True, exist_ok=True)
+        for idx_t in (1, 2):
+            hdr_t = laspy.LasHeader(point_format=3, version="1.2")
+            hdr_t.offsets = np.array([100.0, 200.0, 10.0])
+            hdr_t.scales = np.array([0.001, 0.001, 0.001])
+            las_t = laspy.LasData(hdr_t)
+            las_t.x = np.array([100.0 + idx_t * 5.0, 100.5 + idx_t * 5.0])
+            las_t.y = np.array([200.0, 200.5])
+            las_t.z = np.array([10.0, 15.0])
+            las_t.write(str(part_proj / "t" / f"t_{idx_t:04d}.las"))
+            (part_proj / "photos" / "t" / f"t_{idx_t:04d}.jpg").write_bytes(b"JPG")
+
+        pd.DataFrame([
+            {"FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Сосна", "Diam_cm": 24.0, "Height_m": 5.0, "Crown_Area_m2": 2.0, "Status": "Хорошее", "Lat": 60.0, "Lon": 30.0},
+            {"FileName": "t_0002.las", "LifeForm": "Дерево", "Species": "Берёза", "Diam_cm": 18.0, "Height_m": 5.0, "Crown_Area_m2": 2.0, "Status": "Хорошее", "Lat": 60.001, "Lon": 30.001},
+        ]).to_csv(part_proj / "part_proj_Tree_WGS.csv", index=False)
+
+        win.load_project(part_proj)
+        assert win.combo_class_filter.findText("Часть (p)") >= 0
+        assert win.insp_class.findData("p") >= 0
+        win.table_view.selectRow(0)
+        app.processEvents()
+        win.change_current_object_class("p")
+        assert (part_proj / "p" / "p_0001.las").exists()
+        assert (part_proj / "photos" / "p" / "p_0001.jpg").exists()
+        assert not (part_proj / "t" / "t_0002.las").exists()
+        assert (part_proj / "t" / "t_0001.las").exists()
+
+        part_idx = win.combo_class_filter.findText("Часть (p)")
+        win.combo_class_filter.setCurrentIndex(part_idx)
+        app.processEvents()
+        assert win.proxy_model.rowCount() == 1
+        fn_filtered = str(win.proxy_model.index(0, 0).data() or "")
+        assert fn_filtered == "p_0001.las", f"Expected p_0001.las, got {fn_filtered}"
+        win.combo_class_filter.setCurrentIndex(0)
+        app.processEvents()
+
+        val_part = validate_project(win.project_manager, win.table_model.get_dataframe())
+        assert val_part["summary"]["errors"] == 0, f"Unexpected errors: {val_part['issues']}"
+        print("[Pass] Section 30 'Часть' (p/) move, filtering & validation verified.")
+
+        # --- Section 31: Scene Cloud Detection, Spatial Index & Viewer Overlay ---
+        print("\n--- Testing Section 31: Scene Cloud Overlay & Spatial Index ---")
+        from scene_cloud_index import build_scene_index, SceneCloudIndex
+        scene_proj = test_dir / "scene_proj"
+        (scene_proj / "t").mkdir(parents=True, exist_ok=True)
+        # Создаём исходную сцену в корне проекта (20x20 м вокруг дерева в 1000, 2000)
+        hdr_s = laspy.LasHeader(point_format=3, version="1.2")
+        hdr_s.offsets = np.array([1000.0, 2000.0, 50.0])
+        hdr_s.scales = np.array([0.001, 0.001, 0.001])
+        las_s = laspy.LasData(hdr_s)
+        gx, gy = np.meshgrid(np.linspace(985.0, 1015.0, 31), np.linspace(1985.0, 2015.0, 31))
+        las_s.x = gx.ravel()
+        las_s.y = gy.ravel()
+        las_s.z = np.full(gx.size, 52.0)
+        las_s.intensity = np.full(gx.size, 12345, dtype=np.uint16)
+        las_s.red = np.full(gx.size, 100 * 256, dtype=np.uint16)
+        las_s.green = np.full(gx.size, 180 * 256, dtype=np.uint16)
+        las_s.blue = np.full(gx.size, 60 * 256, dtype=np.uint16)
+        scene_laz_path = scene_proj / "full_scene.laz"
+        las_s.write(str(scene_laz_path))
+
+        # Дерево t_0001 в центре (1000, 2000)
+        hdr_obj = laspy.LasHeader(point_format=3, version="1.2")
+        hdr_obj.offsets = np.array([1000.0, 2000.0, 50.0])
+        hdr_obj.scales = np.array([0.001, 0.001, 0.001])
+        las_o = laspy.LasData(hdr_obj)
+        las_o.x = np.array([999.5, 1000.5, 1000.0])
+        las_o.y = np.array([1999.5, 2000.5, 2000.0])
+        las_o.z = np.array([50.0, 54.0, 51.3])
+        las_o.write(str(scene_proj / "t" / "t_0001.las"))
+        pd.DataFrame([
+            {"FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Сосна", "Diam_cm": 20.0, "Height_m": 4.0, "Crown_Area_m2": 1.0, "Status": "Хорошее"}
+        ]).to_csv(scene_proj / "scene_Tree_WGS.csv", index=False)
+
+        mgr_s = ProjectDataManager(scene_proj)
+        assert mgr_s.scene_cloud_path is not None and mgr_s.scene_cloud_path.name == "full_scene.laz"
+        val_scene = validate_project(mgr_s)
+        orphan_msgs = [iss.message for iss in val_scene["issues"] if "full_scene.laz" in iss.filename or "full_scene.laz" in iss.message]
+        assert not orphan_msgs, f"Root scene cloud should not be flagged as orphan: {orphan_msgs}"
+
+        idx_cache = test_dir / "_scene_cache"
+        idx_dir = build_scene_index(scene_laz_path, cache_root=idx_cache, cell_size=2.0)
+        assert idx_dir is not None
+        sc_idx = SceneCloudIndex(idx_dir)
+        assert sc_idx.has_rgb is True and sc_idx.has_intensity is True
+        pts_small, rgb_small, int_small = sc_idx.query_cylinder_with_attrs(1000.0, 2000.0, 50.0, radius_m=1.5)
+        pts_large = sc_idx.query_cylinder(1000.0, 2000.0, 50.0, radius_m=10.0)
+        assert 0 < len(pts_small) < len(pts_large), f"Expected monotonic radius query, got {len(pts_small)} vs {len(pts_large)}"
+        assert rgb_small is not None and rgb_small.shape == (len(pts_small), 3)
+        assert int(rgb_small[0, 0]) == 100 and int(rgb_small[0, 1]) == 180 and int(rgb_small[0, 2]) == 60
+        assert int_small is not None and len(int_small) == len(pts_small) and int(int_small[0]) == 12345
+        assert float(np.max(np.hypot(pts_small[:, 0], pts_small[:, 1]))) <= 1.501
+        assert abs(float(np.mean(pts_small[:, 2])) - 2.0) < 0.05
+
+        pcv = win.point_cloud_view
+        pcv.shutdown_scene_index()
+        pcv._scene_index = sc_idx
+        pcv.scene_cloud_path = scene_laz_path
+        pcv.load_las(scene_proj / "t" / "t_0001.las")
+        pcv._update_scene_overlay_controls_visibility()
+        assert pcv.btn_scene_overlay.isHidden() is False
+        assert pcv.spin_scene_radius.isHidden() is True
+        assert pcv.combo_scene_color.isHidden() is True
+        assert pcv.spin_scene_radius.minimum() == 0.1
+        assert pcv.spin_scene_radius.maximum() == 20.0
+
+        pcv.set_scene_overlay_radius(6.0)
+        pcv.btn_scene_overlay.setChecked(True)
+        app.processEvents()
+        assert pcv.spin_scene_radius.isHidden() is False
+        assert pcv.combo_scene_color.isHidden() is False
+        assert "scene_overlay" in pcv.plotter.actors
+        assert pcv._scene_raw_points is not None and len(pcv._scene_raw_points) > 0
+
+        # Переключение всех 4 режимов раскраски наложенного облака
+        for mode_code in ("rgb", "height", "intensity", "contrast"):
+            c_idx = pcv.combo_scene_color.findData(mode_code)
+            assert c_idx >= 0, f"Color mode {mode_code} missing in combo_scene_color"
+            pcv.combo_scene_color.setCurrentIndex(c_idx)
+            app.processEvents()
+            assert pcv.scene_overlay_color_mode == mode_code
+            assert "scene_overlay" in pcv.plotter.actors
+
+        # Проверка сохранения и восстановления режима цвета и радиуса в QSettings
+        tmp_ini = test_dir / "scene_ui.ini"
+        tmp_settings = QtCore.QSettings(str(tmp_ini), QtCore.QSettings.Format.IniFormat)
+        pcv.set_scene_overlay_color_mode("rgb")
+        pcv.set_scene_overlay_radius(12.5)
+        win.save_ui_state(tmp_settings)
+        tmp_settings.sync()
+        pcv.set_scene_overlay_color_mode("contrast")
+        pcv.set_scene_overlay_radius(2.0)
+        win.restore_ui_state(tmp_settings)
+        assert pcv.scene_overlay_color_mode == "rgb"
+        assert abs(pcv.scene_overlay_radius - 12.5) < 0.05
+
+        # Проверка фильтрации наложения в горизонтальном срезе Z=2.0 м
+        idx_h = pcv.combo_slice_mode.findData("horizontal")
+        pcv.combo_slice_mode.setCurrentIndex(idx_h)
+        pcv.spin_slice_pos.setValue(2.0)
+        app.processEvents()
+        assert "scene_overlay" in pcv.plotter.actors
+
+        pcv.btn_scene_overlay.setChecked(False)
+        app.processEvents()
+        assert "scene_overlay" not in pcv.plotter.actors
+        assert pcv.spin_scene_radius.isHidden() is True
+        assert pcv.combo_scene_color.isHidden() is True
+        pcv.shutdown_scene_index()
+        print("[Pass] Section 31 Scene Cloud detection, Spatial Index & Viewer Overlay verified.")
+
+        # --- Section 32: Custom Basemaps, Species/Diameter Styles, Labels & Hidden Edge Cases ---
+        print("\n--- Testing Section 32: Custom Basemaps, Species/Diameter Styles & Hidden Edge Cases ---")
+        import sqlite3 as _sq3
+        import threading as _threading
+        from PIL import Image as _PilImg
+        from map_basemaps import (
+            CustomBasemapEntry,
+            MbtilesReader,
+            MissingCrsError,
+            build_entry_from_mbtiles,
+            build_entry_from_raster,
+            discover_project_basemaps,
+            format_xyz_url,
+            load_external_gpkg_points,
+            load_raster_pixmap,
+            read_raster_georef,
+            validate_xyz_url_template,
+        )
+        from map_styles import (
+            DEFAULT_DIAMETER_BINS,
+            EMPTY_VALUE_COLOR,
+            MapStyleConfig,
+            default_species_color,
+            normalize_diameter_bins,
+        )
+        from minimap_window import CustomBasemapsDialog, MapStyleDialog, TileManager
+        from scene_cloud_index import cleanup_old_format_indexes, get_scene_index_dir
+
+        sec32_dir = test_dir / "sec32_map_features"
+        sec32_dir.mkdir(parents=True, exist_ok=True)
+
+        # 32.1 GeoTIFF with GeoKeys (EPSG:32636) + PNG with .pgw/.prj + rotated worldfile + MissingCrsError
+        tif_path = sec32_dir / "ortho_32636.tif"
+        _PilImg.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8), mode="RGB").save(
+            tif_path,
+            tiffinfo={
+                33550: (2.0, 2.0, 0.0),
+                33922: (0.0, 0.0, 0.0, 350000.0, 6650000.0, 0.0),
+                34735: (1, 1, 0, 1, 3072, 0, 1, 32636),
+            },
+        )
+        geo_tif = read_raster_georef(tif_path)
+        assert geo_tif["crs_label"] == "EPSG:32636"
+        assert 59.0 < geo_tif["bounds_wgs84"][0] < 61.0 and 29.0 < geo_tif["bounds_wgs84"][2] < 32.0
+        pm_tif = load_raster_pixmap(tif_path, max_dim=128)
+        assert not pm_tif.isNull() and pm_tif.width() == 64
+
+        png_rot = sec32_dir / "rotated.png"
+        _PilImg.fromarray(np.full((40, 60, 4), 200, dtype=np.uint8), mode="RGBA").save(png_rot)
+        (sec32_dir / "rotated.pgw").write_text("1.5\n0.4\n0.4\n-1.5\n350100.0\n6650100.0\n", encoding="utf-8")
+        (sec32_dir / "rotated.prj").write_text(
+            'PROJCS["WGS 84 / UTM zone 36N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],'
+            'PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],'
+            'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",33],PARAMETER["scale_factor",0.9996],'
+            'PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]',
+            encoding="utf-8",
+        )
+        geo_rot = read_raster_georef(png_rot)
+        assert geo_rot["rotated"] is True and len(geo_rot["corners_wgs84"]) == 4
+
+        png_nocrs = sec32_dir / "no_crs.png"
+        _PilImg.fromarray(np.zeros((20, 20, 3), dtype=np.uint8), mode="RGB").save(png_nocrs)
+        (sec32_dir / "no_crs.pgw").write_text("1.0\n0.0\n0.0\n-1.0\n4187000.0\n7509000.0\n", encoding="utf-8")
+        raised_missing = False
+        try:
+            read_raster_georef(png_nocrs)
+        except MissingCrsError:
+            raised_missing = True
+        assert raised_missing, "Expected MissingCrsError for projected raster without PRJ"
+        geo_exp = read_raster_georef(png_nocrs, explicit_crs="EPSG:3857")
+        assert geo_exp["crs_label"] == "EPSG:3857"
+
+        # 32.2 MBTiles (including auto bounds when metadata bounds omitted + TMS flip + Windows file unlock)
+        mb_path = sec32_dir / "local_plan.mbtiles"
+        tile_buf = QtCore.QBuffer()
+        tile_buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+        QtGui.QPixmap(32, 32).save(tile_buf, "PNG")
+        tile_blob = bytes(tile_buf.data())
+        tile_buf.close()
+
+        z_mb, x_mb, y_xyz_mb = 16, 38327, 19060  # СПб примерно (60N, 30.3E)
+        y_tms_mb = (1 << z_mb) - 1 - y_xyz_mb
+        con_mb = _sq3.connect(str(mb_path))
+        con_mb.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+        con_mb.execute("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
+        con_mb.execute("INSERT INTO metadata VALUES ('name', 'План участка'), ('format', 'png')")
+        con_mb.execute("INSERT INTO tiles VALUES (?, ?, ?, ?)", (z_mb, x_mb, y_tms_mb, tile_blob))
+        con_mb.commit()
+        con_mb.close()
+
+        mb_entry = build_entry_from_mbtiles(mb_path)
+        assert mb_entry.title == "План участка" and mb_entry.bounds_wgs84 is not None
+        assert 59.0 < mb_entry.bounds_wgs84[0] < 61.0
+        mb_reader = MbtilesReader(mb_path)
+        assert mb_reader.get_tile(z_mb, x_mb, y_xyz_mb) is not None
+        assert mb_reader.get_tile(z_mb, x_mb, y_xyz_mb + 1) is None
+        mb_reader.close()
+
+        # 32.3 XYZ/TMS URL validation & formatting
+        assert validate_xyz_url_template("https://tile.example.org/{z}/{x}/{y}.png")[0] is True
+        assert validate_xyz_url_template("https://tile.example.org/{z}/{x}/{-y}.png")[0] is True
+        assert validate_xyz_url_template("file:///C:/tiles/{z}/{x}/{y}.png")[0] is False
+        assert validate_xyz_url_template("https://tile.example.org/{x}/{y}.png")[0] is False
+        assert format_xyz_url("https://a.org/{z}/{x}/{-y}.png", 3, 2, 1) == "https://a.org/3/2/6.png"
+        assert format_xyz_url("https://a.org/{z}/{x}/{y}.png", 3, 2, 1, tms_y=True) == "https://a.org/3/2/6.png"
+
+        # 32.4 Project auto-discovery of basemaps/ & validator skips basemaps/
+        bm_proj = sec32_dir / "proj_with_bm"
+        create_mock_tree_las(bm_proj / "t" / "t_0001.las")
+        df_bm = pd.DataFrame([{
+            "FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Берёза повислая",
+            "Diam_cm": 24.0, "Height_m": 15.0, "Crown_Area_m2": 5.0, "Status": "Хорошее",
+            "Lat": 59.95, "Lon": 30.30,
+        }, {
+            "FileName": "t_0002.las", "LifeForm": "Дерево", "Species": "Сосна обыкновенная",
+            "Diam_cm": 42.5, "Height_m": 21.0, "Crown_Area_m2": 6.0, "Status": "Аварийное",
+            "Lat": 59.95001, "Lon": 30.30001,
+        }])
+        create_mock_tree_las(bm_proj / "t" / "t_0002.las")
+        (bm_proj / "photos").mkdir(parents=True, exist_ok=True)
+        df_bm.to_csv(bm_proj / "proj_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        (bm_proj / "basemaps").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(tif_path, bm_proj / "basemaps" / "ortho.tif")
+        shutil.copyfile(mb_path, bm_proj / "basemaps" / "local.mbtiles")
+        # Картинка без world-файла должна быть проигнорирована
+        _PilImg.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(bm_proj / "basemaps" / "unreferenced.png")
+
+        discovered = discover_project_basemaps(bm_proj)
+        assert len(discovered) == 2 and all(e.from_project for e in discovered)
+        dm_bm = ProjectDataManager(bm_proj)
+        rep_bm = validate_project(dm_bm)
+        assert not any("basemaps" in iss.message.lower() for iss in rep_bm["issues"])
+
+        # 32.5 Species color/label config, diameter bins, anti-overlap labels & persistence
+        assert default_species_color("Берёза повислая") == default_species_color("  береза   ПОВИСЛАЯ ")
+        assert default_species_color("") == EMPTY_VALUE_COLOR
+        norm_bins = normalize_diameter_bins([
+            {"max_cm": 40, "color": "#abcdef", "label": ""},
+            {"max_cm": 15, "color": "badhex", "label": ""},
+            {"max_cm": 15, "color": "#112233", "label": "до 15"},
+            {"max_cm": -5, "color": "#000000", "label": "bad"},
+            {"max_cm": None, "color": "#ef476f", "label": "свыше 40"},
+        ])
+        assert len(norm_bins) == 3 and norm_bins[0]["max_cm"] == 15.0 and norm_bins[2]["max_cm"] is None
+
+        style_cfg = MapStyleConfig()
+        style_cfg.set_species_color("Берёза повислая", "#ff0055")
+        style_cfg.set_species_label("Берёза повислая", "Бп")
+        style_cfg.size_by_diameter = True
+        assert style_cfg.get_species_color("береза повислая") == "#ff0055"
+        assert style_cfg.get_species_color("") == EMPTY_VALUE_COLOR
+        assert style_cfg.get_diameter_color(0.0) == EMPTY_VALUE_COLOR
+        assert style_cfg.get_diameter_color(10.0) == DEFAULT_DIAMETER_BINS[0]["color"]
+        assert style_cfg.get_diameter_color(10.1) == DEFAULT_DIAMETER_BINS[1]["color"]
+        assert style_cfg.get_diameter_color(80.0) == DEFAULT_DIAMETER_BINS[-1]["color"]
+
+        win.load_project(bm_proj)
+        app.processEvents()
+        win.action_toggle_minimap()
+        mm = win.minimap_window
+        assert len(mm._project_basemaps) == 2
+        mm.set_style_config(style_cfg)
+        mm.add_custom_basemap(CustomBasemapEntry(
+            id="xyz_test", kind="xyz", title="Тест XYZ",
+            source="https://tile.example.org/{z}/{x}/{y}.png",
+        ))
+        mm.resize(780, 560)
+        idx_sp = mm.combo_color_by.findData("species")
+        idx_dm = mm.combo_color_by.findData("diameter")
+        assert idx_sp >= 2 and idx_dm >= 3
+        mm.combo_color_by.setCurrentIndex(idx_sp)
+        mm.chk_labels.setChecked(True)
+        mm.combo_label_mode.setCurrentIndex(mm.combo_label_mode.findData("species"))
+        mm.repaint()
+        app.processEvents()
+        # В одной точке -> антиперекрытие рисует выбранный объект ('Бп'), а второй перекрывающийся отсекается
+        drawn_texts = [t for t, _r in mm.canvas.last_drawn_labels]
+        assert "Бп" in drawn_texts
+        assert len(mm.canvas.last_drawn_labels) < 2, "Overlapping badge should be skipped"
+
+        # Проверка живого обновления цвета/диаметра при правке в инспекторе
+        win.insp_species.setCurrentText("Липа мелколистная")
+        win.insp_diam.setValue(48.0)
+        app.processEvents()
+        assert mm.canvas.points[0]["species"] == "Липа мелколистная"
+        assert abs(mm.canvas.points[0]["diam_cm"] - 48.0) < 0.05
+
+        # Проверка открытия диалогов стиля и своих подложек (тёмная и светлая тема)
+        dlg_s = MapStyleDialog(mm.style_config, ["Берёза повислая"], initial_tab=0, is_dark=False, parent=mm)
+        assert dlg_s.table_species.rowCount() > 0
+        dlg_b = CustomBasemapsDialog(mm._all_custom_basemaps(), bm_proj, dm_bm.crs, is_dark=True, parent=mm)
+        assert dlg_b.table.rowCount() == 3
+
+        # Сохранение/восстановление настроек карты + сброс закадровой геометрии
+        mm_ini = sec32_dir / "minimap_test.ini"
+        mm_set = QtCore.QSettings(str(mm_ini), QtCore.QSettings.Format.IniFormat)
+        mm.combo_color_by.setCurrentIndex(idx_dm)
+        mm.combo_label_mode.setCurrentIndex(mm.combo_label_mode.findData("species_diam"))
+        mm.move(99999, 99999)
+        mm.save_settings(mm_set)
+        mm_set.sync()
+        mm.combo_color_by.setCurrentIndex(0)
+        mm.restore_settings(mm_set)
+        assert mm.combo_color_by.currentData() == "diameter"
+        assert mm.combo_label_mode.currentData() == "species_diam"
+        assert mm.style_config.species_labels.get("береза повислая") == "Бп"
+        screens_now = QtGui.QGuiApplication.screens()
+        if screens_now:
+            assert any(s.availableGeometry().intersects(mm.frameGeometry()) for s in screens_now)
+
+        # 32.6 Внешний GPKG с сохранением Diam_cm (включая запятую) и Height_m
+        ext_gpkg = sec32_dir / "ext_diams.gpkg"
+        gdf_ext = gpd_mod.GeoDataFrame(
+            [{"FileName": "t_0001.las", "Species": "Дуб", "Diam_cm": "33,5", "Height_m": 18.2, "Status": "Хорошее"}],
+            geometry=[ShpPoint(30.30, 59.95)],
+            crs="EPSG:4326",
+        )
+        gdf_ext.to_file(ext_gpkg, driver="GPKG", layer="Tree")
+        ext_pts = load_external_gpkg_points(ext_gpkg, ["t", "b", "p"])
+        assert len(ext_pts) == 1 and abs(ext_pts[0]["diam_cm"] - 33.5) < 0.05 and abs(ext_pts[0]["height_m"] - 18.2) < 0.05
+
+        # 32.7 Битый кэш фрагмента карты (HTML вместо PNG) удаляется автоматически
+        tm_corrupt = TileManager(cache_root=sec32_dir / "tile_cache_corrupt")
+        bad_tile = tm_corrupt._tile_file_path("osm", 10, 5, 7)
+        bad_tile.parent.mkdir(parents=True, exist_ok=True)
+        bad_tile.write_text("<html>502 Bad Gateway</html>", encoding="utf-8")
+        assert tm_corrupt.get_tile("osm", 10, 5, 7) is None
+        assert not bad_tile.exists(), "Corrupt cached tile must be unlinked"
+        tm_corrupt.shutdown()
+
+        # 32.8 Пустой проект очищает точки на уже открытой карте (без показа модального окна)
+        empty_proj = sec32_dir / "empty_proj"
+        empty_proj.mkdir(parents=True, exist_ok=True)
+        if win.table_model:
+            win.table_model.is_dirty = False
+        orig_warn_32 = QtWidgets.QMessageBox.warning
+        QtWidgets.QMessageBox.warning = staticmethod(lambda *a, **kw: QtWidgets.QMessageBox.StandardButton.Ok)
+        try:
+            win.load_project(empty_proj)
+            app.processEvents()
+        finally:
+            QtWidgets.QMessageBox.warning = orig_warn_32
+        assert len(mm.canvas.points) == 0
+        mm.hide()
+        mm.canvas.close_resources()
+
+        # 32.9 Скрытые сценарии scene_cloud_index: поздний 16-бит RGB, без RGB/интенсивности, отмена, усечённый файл, очистка v1
+        late16_las = sec32_dir / "late16_scene.laz"
+        hdr16 = laspy.LasHeader(point_format=3, version="1.2")
+        hdr16.offsets = np.array([0.0, 0.0, 0.0])
+        hdr16.scales = np.array([0.01, 0.01, 0.01])
+        las16 = laspy.LasData(hdr16)
+        las16.x = np.linspace(0.0, 2.0, 100)
+        las16.y = np.linspace(0.0, 2.0, 100)
+        las16.z = np.linspace(0.0, 10.0, 100)
+        r16 = np.concatenate([np.full(50, 200, dtype=np.uint16), np.full(50, 65280, dtype=np.uint16)])
+        las16.red = r16
+        las16.green = r16
+        las16.blue = r16
+        las16.intensity = np.full(100, 1000, dtype=np.uint16)
+        las16.write(str(late16_las))
+
+        idx16_dir = build_scene_index(late16_las, cache_root=sec32_dir / "sc_cache", chunk_size=50)
+        assert idx16_dir is not None
+        sc16 = SceneCloudIndex(idx16_dir)
+        q_pts, q_rgb, q_int = sc16.query_cylinder_with_attrs(1.0, 1.0, 0.0, 5.0, include_attrs=True)
+        assert len(q_pts) == 100 and q_rgb is not None
+        # Первые 50 точек (200 >> 8 == 0) и последние 50 точек (65280 >> 8 == 255)
+        assert int(np.min(q_rgb[:, 0])) == 0 and int(np.max(q_rgb[:, 0])) == 255
+        sc16.close()
+
+        # Отмена построения индекса оставляет чистый каталог без ready.flag и .tmp
+        cancel_ev = _threading.Event()
+        cancel_ev.set()
+        res_cancel = build_scene_index(late16_las, cache_root=sec32_dir / "sc_cancel", cancel_event=cancel_ev)
+        assert res_cancel is None
+        assert not any((sec32_dir / "sc_cancel").rglob("ready.flag"))
+        assert not any((sec32_dir / "sc_cancel").rglob("*.tmp*"))
+
+        # Очистка устаревших v1 индексов
+        cl_root = sec32_dir / "sc_cleanup"
+        (cl_root / "old_v1").mkdir(parents=True, exist_ok=True)
+        (cl_root / "old_v1" / "ready.flag").write_text("v1:100:1\n", encoding="utf-8")
+        (cl_root / "cur_v2").mkdir(parents=True, exist_ok=True)
+        (cl_root / "cur_v2" / "ready.flag").write_text("v2:100:1\n", encoding="utf-8")
+        assert cleanup_old_format_indexes(cl_root) == 1
+        assert not (cl_root / "old_v1").exists() and (cl_root / "cur_v2").is_dir()
+
+        # Проверка усечённого points.bin -> ValueError
+        trunc_dir = sec32_dir / "trunc_idx"
+        shutil.copytree(idx16_dir, trunc_dir)
+        (trunc_dir / "points.bin").write_bytes(b"\x00" * 4)
+        trunc_raised = False
+        try:
+            SceneCloudIndex(trunc_dir)
+        except ValueError:
+            trunc_raised = True
+        assert trunc_raised, "Truncated points.bin must raise ValueError"
+
+        # Облако сцены без RGB и без Intensity: режимы rgb и intensity откатываются на контрастный цвет без сбоя
+        plain_proj = sec32_dir / "plain_scene_proj"
+        plain_proj.mkdir(parents=True, exist_ok=True)
+        hdr0 = laspy.LasHeader(point_format=0, version="1.2")
+        hdr0.offsets = np.array([0.0, 0.0, 0.0])
+        hdr0.scales = np.array([0.01, 0.01, 0.01])
+        las0 = laspy.LasData(hdr0)
+        las0.x = np.linspace(0.0, 5.0, 60)
+        las0.y = np.linspace(0.0, 5.0, 60)
+        las0.z = np.linspace(0.0, 8.0, 60)
+        las0.write(str(plain_proj / "scene_plain.las"))
+        create_mock_tree_las(plain_proj / "t" / "t_0001.las", center_x=2.5, center_y=2.5, z_base=0.0)
+        pd.DataFrame([{
+            "FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Ель",
+            "Diam_cm": 20.0, "Height_m": 10.0, "Crown_Area_m2": 3.0, "Status": "Хорошее",
+        }]).to_csv(plain_proj / "plain_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+
+        win.load_project(plain_proj)
+        app.processEvents()
+        # Сбрасываем возможный срез с предыдущей секции
+        idx_none_slice = pcv.combo_slice_mode.findData("none")
+        if idx_none_slice >= 0:
+            pcv.combo_slice_mode.setCurrentIndex(idx_none_slice)
+        # Подключаем локальный кэш индекса
+        idx0_dir = build_scene_index(plain_proj / "scene_plain.las", cache_root=sec32_dir / "sc_plain_cache")
+        assert idx0_dir is not None
+        pcv.set_scene_cloud(plain_proj / "scene_plain.las", cache_root=sec32_dir / "sc_plain_cache")
+        pcv.btn_scene_overlay.setChecked(True)
+        pcv.set_scene_overlay_color_mode("rgb")
+        app.processEvents()
+        assert "scene_overlay" in pcv.plotter.actors
+        assert "нет RGB" in pcv.lbl_scene_info.text()
+
+        # В формате LAS 0 intensity присутствует всегда; имитируем индекс без файла intensity.bin
+        pcv.shutdown_scene_index()
+        (idx0_dir / "intensity.bin").unlink(missing_ok=True)
+        pcv.set_scene_cloud(plain_proj / "scene_plain.las", cache_root=sec32_dir / "sc_plain_cache")
+        pcv.set_scene_overlay_color_mode("intensity")
+        app.processEvents()
+        assert "scene_overlay" in pcv.plotter.actors
+        assert "нет инт." in pcv.lbl_scene_info.text()
+
+        pcv.btn_scene_overlay.setChecked(False)
+        pcv.shutdown_scene_index()
+        shutil.rmtree(get_scene_index_dir(plain_proj / "scene_plain.las"), ignore_errors=True)
+
+        # Круговой тест переноса в 'Часть (p/)' с camera_meta.json, сохранением (.bak) и проверкой валидатора (0 ошибок)
+        p_rt_dir = sec32_dir / "part_roundtrip"
+        create_mock_tree_las(p_rt_dir / "t" / "t_0001.las")
+        (p_rt_dir / "photos").mkdir(parents=True, exist_ok=True)
+        _PilImg.fromarray(np.full((16, 16, 3), 180, dtype=np.uint8)).save(p_rt_dir / "photos" / "t_0001_001.jpg")
+        (p_rt_dir / "camera_meta.json").write_text(
+            json.dumps({"photos/t_0001_001.jpg": {"yaw": 0.0, "t": [0, 0, 0]}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        df_prt = pd.DataFrame([{
+            "FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Сосна",
+            "Diam_cm": 18.0, "Height_m": 12.0, "Crown_Area_m2": 4.0, "Status": "Хорошее",
+            "Lat": 59.95, "Lon": 30.30,
+        }])
+        df_prt.to_csv(p_rt_dir / "prt_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        dm_prt = ProjectDataManager(p_rt_dir)
+        ok_mv, msg_mv = dm_prt.change_object_class(0, "p")
+        assert ok_mv, f"Part move failed: {msg_mv}"
+        ok_sv, msg_sv = dm_prt.save_changes(dm_prt.df)
+        assert ok_sv, f"Part save failed: {msg_sv}"
+        assert (p_rt_dir / "p" / "p_0001.las").is_file()
+        assert (p_rt_dir / "photos" / "p" / "p_0001.jpg").is_file()
+        assert (p_rt_dir / "prt_Tree_WGS.csv.bak").is_file()
+        assert (p_rt_dir / "camera_meta.json.bak").is_file()
+        meta_reloaded = json.loads((p_rt_dir / "camera_meta.json").read_text(encoding="utf-8"))
+        assert "photos/p/p_0001.jpg" in meta_reloaded
+        dm_prt2 = ProjectDataManager(p_rt_dir)
+        rep_prt = validate_project(dm_prt2)
+        assert rep_prt["summary"]["errors"] == 0, f"Unexpected errors after part roundtrip: {rep_prt['issues']}"
+
+        print("[Pass] Section 32 Custom Basemaps, Species/Diameter Styles & Hidden Edge Cases verified.")
+
+        # --- Section 33: Merging Parts from p/ & Startup Cache Cleanup ---
+        print("\n--- Testing Section 33: Merging Parts from p/ ---")
+        from attribute_model import merge_las_files
+        from merge_parts_dialog import MergePartsDialog
+
+        sec33_dir = test_dir / "sec33_merge_parts"
+        sec33_dir.mkdir(parents=True, exist_ok=True)
+
+        # 33.1 merge_las_files с разными offsets/scales, RGB и intensity
+        las_a = sec33_dir / "diff_a.las"
+        hdr_a = laspy.LasHeader(point_format=3, version="1.2")
+        hdr_a.offsets = np.array([100.0, 200.0, 10.0])
+        hdr_a.scales = np.array([0.001, 0.001, 0.001])
+        da = laspy.LasData(hdr_a)
+        da.x = np.array([100.5, 101.0], dtype=np.float64)
+        da.y = np.array([200.5, 201.0], dtype=np.float64)
+        da.z = np.array([10.0, 15.0], dtype=np.float64)
+        da.red = np.array([1000, 2000], dtype=np.uint16)
+        da.green = np.array([3000, 4000], dtype=np.uint16)
+        da.blue = np.array([5000, 6000], dtype=np.uint16)
+        da.intensity = np.array([11, 22], dtype=np.uint16)
+        da.write(str(las_a))
+
+        las_b = sec33_dir / "diff_b.las"
+        hdr_b = laspy.LasHeader(point_format=3, version="1.2")
+        hdr_b.offsets = np.array([500.0, 600.0, 50.0])
+        hdr_b.scales = np.array([0.01, 0.01, 0.01])
+        db = laspy.LasData(hdr_b)
+        db.x = np.array([102.0, 103.5], dtype=np.float64)
+        db.y = np.array([202.0, 203.5], dtype=np.float64)
+        db.z = np.array([25.0, 30.0], dtype=np.float64)
+        db.red = np.array([7000, 8000], dtype=np.uint16)
+        db.green = np.array([9000, 10000], dtype=np.uint16)
+        db.blue = np.array([11000, 12000], dtype=np.uint16)
+        db.intensity = np.array([33, 44], dtype=np.uint16)
+        db.write(str(las_b))
+
+        merged_diff = sec33_dir / "merged_diff.las"
+        n_merged_diff = merge_las_files([las_a, las_b], merged_diff)
+        assert n_merged_diff == 4
+        md = laspy.read(str(merged_diff))
+        assert len(md.x) == 4
+        assert abs(float(md.x[0]) - 100.5) < 0.01 and abs(float(md.x[3]) - 103.5) < 0.01
+        assert abs(float(md.z[3]) - 30.0) < 0.01
+        assert list(md.intensity) == [11, 22, 33, 44]
+        assert list(md.red) == [1000, 2000, 7000, 8000]
+
+        # Проверка merge_las_files на реальных файлах LAS 1.4 fmt 7 с extra_dimension (treeID)
+        erm_t1 = Path(r"C:\Vision\Project\2026-11-16_Build_6_ERM_Crop_segm\t\t_0001.las")
+        erm_t2 = Path(r"C:\Vision\Project\2026-11-16_Build_6_ERM_Crop_segm\t\t_0002.las")
+        if erm_t1.is_file() and erm_t2.is_file():
+            erm_merged = sec33_dir / "erm_merged.laz"
+            n_erm_1 = laspy.read(str(erm_t1)).header.point_count
+            n_erm_2 = laspy.read(str(erm_t2)).header.point_count
+            n_erm_tot = merge_las_files([erm_t1, erm_t2], erm_merged)
+            assert n_erm_tot == n_erm_1 + n_erm_2
+            rm_erm = laspy.read(str(erm_merged))
+            assert "treeID" in rm_erm.point_format.dimension_names
+            assert len(rm_erm.x) == n_erm_tot
+
+        # 33.2 Круговой тест объединения частей p_0001 + p_0002 -> t_0002
+        mp_proj = sec33_dir / "merge_proj"
+        create_mock_tree_las(mp_proj / "t" / "t_0001.las", center_x=10.0, center_y=10.0, z_base=0.0, height=11.0)
+        create_mock_tree_las(mp_proj / "p" / "p_0001.las", center_x=20.0, center_y=20.0, z_base=0.0, height=8.0)
+        create_mock_tree_las(mp_proj / "p" / "p_0002.las", center_x=21.2, center_y=20.5, z_base=7.0, height=9.0)
+        create_mock_tree_las(mp_proj / "p" / "p_0003.las", center_x=60.0, center_y=60.0, z_base=0.0, height=6.0)
+
+        (mp_proj / "photos" / "t").mkdir(parents=True, exist_ok=True)
+        (mp_proj / "photos" / "p").mkdir(parents=True, exist_ok=True)
+        _PilImg.fromarray(np.full((24, 24, 3), 100, dtype=np.uint8)).save(mp_proj / "photos" / "t" / "t_0001.jpg")
+        _PilImg.fromarray(np.full((24, 24, 3), 140, dtype=np.uint8)).save(mp_proj / "photos" / "p" / "p_0001.jpg")
+        _PilImg.fromarray(np.full((24, 24, 3), 180, dtype=np.uint8)).save(mp_proj / "photos" / "p" / "p_0002.jpg")
+        _PilImg.fromarray(np.full((24, 24, 3), 220, dtype=np.uint8)).save(mp_proj / "photos" / "p" / "p_0003.jpg")
+        (mp_proj / "camera_meta.json").write_text(
+            json.dumps({
+                "photos/t/t_0001.jpg": {"yaw": 0.1, "t": [10, 10, 0]},
+                "photos/p/p_0001.jpg": {"yaw": 0.2, "t": [20, 20, 0]},
+                "photos/p/p_0002.jpg": {"yaw": 0.3, "t": [21, 20, 0]},
+                "photos/p/p_0003.jpg": {"yaw": 0.4, "t": [60, 60, 0]},
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        df_mp = pd.DataFrame([
+            {
+                "FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Сосна обыкновенная",
+                "Diam_cm": 22.0, "Height_m": 11.0, "Crown_Area_m2": 3.0, "Status": "Хорошее",
+                "Comment": "Стоит", "Lat": 59.95, "Lon": 30.30,
+            },
+            {
+                "FileName": "p_0001.las", "LifeForm": "Часть", "Species": "",
+                "Diam_cm": 0.0, "Height_m": 8.0, "Crown_Area_m2": 2.0, "Status": "Хорошее",
+                "Comment": "Нижняя часть", "Lat": 59.951, "Lon": 30.301,
+            },
+            {
+                "FileName": "p_0002.las", "LifeForm": "Часть", "Species": "Берёза повислая",
+                "Diam_cm": 28.5, "Height_m": 9.0, "Crown_Area_m2": 2.0, "Status": "Хорошее",
+                "Comment": "Крона сверху", "Lat": 59.9511, "Lon": 30.3011,
+            },
+            {
+                "FileName": "p_0003.las", "LifeForm": "Часть", "Species": "Липа мелколистная",
+                "Diam_cm": 16.0, "Height_m": 6.0, "Crown_Area_m2": 1.5, "Status": "Хорошее",
+                "Comment": "Отдельная", "Lat": 59.952, "Lon": 30.302,
+            },
+        ])
+        gdf_mp = gpd_mod.GeoDataFrame(
+            df_mp,
+            geometry=[ShpPoint(r["Lon"], r["Lat"]) for _, r in df_mp.iterrows()],
+            crs="EPSG:4326",
+        )
+        gdf_mp.to_file(mp_proj / "mp_Tree_WGS.gpkg", driver="GPKG", layer="Tree")
+        df_mp.to_csv(mp_proj / "mp_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+
+        dm_mp = ProjectDataManager(mp_proj)
+        # Проверка отклонений некорректных вызовов
+        assert dm_mp.merge_parts([1], target_class="t")[0] is False
+        assert dm_mp.merge_parts([0, 1], target_class="t")[0] is False  # t_0001 не из p/
+        assert dm_mp.merge_parts([1, 2], target_class="t", primary_row=3)[0] is False
+
+        # Диалог выбора частей + предпросмотр + предупреждение > 15 м
+        dlg_mp = MergePartsDialog(dm_mp, dm_mp.df, initial_primary_row=1, is_dark=True)
+        assert dlg_mp.table.rowCount() == 3
+        assert dlg_mp.btn_merge.isEnabled() is False  # изначально выбрана 1 основная часть
+        dlg_mp.spin_near_radius.setValue(5.0)
+        dlg_mp._on_select_nearby()
+        params_near = dlg_mp.get_merge_params()
+        assert set(params_near["row_indices"]) == {1, 2}, f"Expected nearby parts 1 & 2, got {params_near}"
+        assert dlg_mp.btn_merge.isEnabled() is True
+        assert dlg_mp.lbl_warning.isHidden() is True
+        dlg_mp.preview_canvas.repaint()
+        dlg_mp.preview_canvas.mousePressEvent(QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseButtonPress, QtCore.QPointF(150, 100), QtCore.QPointF(150, 100),
+            QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.KeyboardModifier.NoModifier,
+        ))
+        dlg_mp.preview_canvas.mouseMoveEvent(QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseMove, QtCore.QPointF(210, 115), QtCore.QPointF(210, 115),
+            QtCore.Qt.MouseButton.NoButton, QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.KeyboardModifier.NoModifier,
+        ))
+        dlg_mp.preview_canvas.mouseReleaseEvent(QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseButtonRelease, QtCore.QPointF(210, 115), QtCore.QPointF(210, 115),
+            QtCore.Qt.MouseButton.LeftButton, QtCore.Qt.MouseButton.NoButton, QtCore.Qt.KeyboardModifier.NoModifier,
+        ))
+        # Проверка предупреждения при включении далёкой части p_0003 (~56 м)
+        dlg_mp.spin_near_radius.setValue(50.0)
+        dlg_mp.table.item(2, 0).setCheckState(QtCore.Qt.CheckState.Checked)
+        assert dlg_mp.lbl_warning.isHidden() is False
+        dlg_mp.close()
+
+        # Проверка светлой темы диалога
+        dlg_mp_light = MergePartsDialog(dm_mp, dm_mp.df, initial_primary_row=1, is_dark=False)
+        dlg_mp_light.preview_canvas.repaint()
+        dlg_mp_light.close()
+
+        # Реальное объединение через GUI-проект win (видимость кнопки btn_merge_parts_action)
+        win.load_project(mp_proj)
+        app.processEvents()
+        assert win.btn_merge_parts_action.isVisible() is True
+        assert win.act_merge_parts.isEnabled() is True
+
+        ok_m, msg_m, res_fn = dm_mp.merge_parts(
+            row_indices=[1, 2],
+            target_class="t",
+            primary_row=1,
+            keep_all_photos=True,
+        )
+        assert ok_m, f"merge_parts failed: {msg_m}"
+        assert res_fn == "t_0002.las", f"Expected t_0002.las, got {res_fn}"
+        assert (mp_proj / "t" / "t_0002.las").is_file()
+        assert (mp_proj / "p" / "p_0001.las").is_file()
+        assert not (mp_proj / "p" / "p_0002.las").exists()
+        assert not (mp_proj / "p" / "p_0003.las").exists()
+        merged_t2 = laspy.read(str(mp_proj / "t" / "t_0002.las"))
+        assert len(merged_t2.x) == 600
+        row_t2 = dm_mp.df[dm_mp.df["FileName"] == "t_0002.las"].iloc[0]
+        assert row_t2["Species"] == "Берёза повислая"
+        assert abs(float(row_t2["Diam_cm"]) - 28.5) < 0.05
+        assert abs(float(row_t2["Height_m"]) - 16.0) < 0.2
+        assert "Нижняя часть" in row_t2["Comment"] and "Крона сверху" in row_t2["Comment"]
+        assert (mp_proj / "photos" / "t" / "t_0002_1.jpg").is_file()
+        assert (mp_proj / "photos" / "t" / "t_0002_2.jpg").is_file()
+        meta_after_m = json.loads((mp_proj / "camera_meta.json").read_text(encoding="utf-8"))
+        assert "photos/t/t_0002_1.jpg" in meta_after_m and "photos/t/t_0002_2.jpg" in meta_after_m
+        assert "photos/p/p_0001.jpg" in meta_after_m  # бывшая p_0003 перенумерована в p_0001
+        assert any(d.is_dir() and d.name.startswith(".vision_merged_backup_") for d in mp_proj.iterdir())
+
+        # Проверка валидатора после перезагрузки проекта (0 ошибок, 0 неучтённых файлов)
+        dm_mp_reloaded = ProjectDataManager(mp_proj)
+        rep_mp = validate_project(dm_mp_reloaded)
+        assert rep_mp["summary"]["errors"] == 0, f"Unexpected validation errors: {rep_mp['issues']}"
+        assert not any("Неучтённый файл" in iss.message for iss in rep_mp["issues"])
+
+        # После объединения осталась 1 часть в p/ -> кнопка объединения автоматически скрывается
+        win.load_project(mp_proj)
+        app.processEvents()
+        assert win.btn_merge_parts_action.isVisible() is False
+        assert win.act_merge_parts.isEnabled() is False
+
+        # 33.3 Тест keep_all_photos=False + target_class='p' + формат .laz
+        laz_proj = sec33_dir / "merge_laz_proj"
+        create_mock_tree_las(laz_proj / "p" / "p_0001.laz", center_x=5.0, center_y=5.0, z_base=0.0, height=5.0)
+        create_mock_tree_las(laz_proj / "p" / "p_0002.laz", center_x=6.0, center_y=5.5, z_base=4.0, height=5.0)
+        (laz_proj / "photos" / "p").mkdir(parents=True, exist_ok=True)
+        _PilImg.fromarray(np.full((16, 16, 3), 120, dtype=np.uint8)).save(laz_proj / "photos" / "p" / "p_0001.jpg")
+        _PilImg.fromarray(np.full((16, 16, 3), 150, dtype=np.uint8)).save(laz_proj / "photos" / "p" / "p_0002.jpg")
+        pd.DataFrame([
+            {"FileName": "p_0001.laz", "LifeForm": "Часть", "Species": "Дуб", "Diam_cm": 30.0, "Height_m": 5.0, "Crown_Area_m2": 2.0, "Status": "Хорошее", "Lat": 59.9, "Lon": 30.3},
+            {"FileName": "p_0002.laz", "LifeForm": "Часть", "Species": "", "Diam_cm": 0.0, "Height_m": 5.0, "Crown_Area_m2": 2.0, "Status": "Хорошее", "Lat": 59.9, "Lon": 30.3},
+        ]).to_csv(laz_proj / "laz_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        dm_laz = ProjectDataManager(laz_proj)
+        ok_l, msg_l, fn_l = dm_laz.merge_parts([0, 1], target_class="p", primary_row=0, keep_all_photos=False)
+        assert ok_l, f"LAZ keep_all_photos=False merge failed: {msg_l}"
+        assert fn_l == "p_0001.laz" and (laz_proj / "p" / "p_0001.laz").is_file()
+        assert len(dm_laz.df) == 1
+        assert laspy.read(str(laz_proj / "p" / "p_0001.laz")).header.point_count == 600
+        assert (laz_proj / "photos" / "p" / "p_0001.jpg").is_file()
+        assert not (laz_proj / "photos" / "p" / "p_0002.jpg").exists()
+
+        print("[Pass] Section 33 Merging Parts from p/ verified.")
 
         if win.table_model:
             win.table_model.is_dirty = False
-        try:
-            win.point_cloud_view.plotter.close()
-        except Exception:
-            pass
         win.close()
 
         print("\n" + "="*50)
@@ -2966,6 +3740,13 @@ def run_vision_tests():
         print("="*50)
 
     finally:
+        if "win" in locals() and win is not None:
+            try:
+                if win.table_model:
+                    win.table_model.is_dirty = False
+                win.close()
+            except Exception:
+                pass
         shutil.rmtree(test_dir, ignore_errors=True)
 
 

@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import uuid
 import shutil
 import warnings
@@ -9,7 +10,7 @@ from collections import OrderedDict
 import numpy as np
 import pandas as pd
 
-from PyQt6 import QtCore, QtGui, QtWidgets
+from PyQt6 import QtCore, QtGui
 
 try:
     import geopandas as gpd
@@ -83,6 +84,7 @@ CLASS_CONFIG = {
     'm': {'name': 'Растительный массив', 'folder': 'm', 'prefix': 'm', 'label': '🌲 Растительный массив (папка m/)'},
     'h': {'name': 'Живая изгородь', 'folder': 'h', 'prefix': 'h', 'label': '🎋 Живая изгородь (папка h/)'},
     'v': {'name': 'Вертикальное озеленение', 'folder': 'v', 'prefix': 'v', 'label': '🍃 Вертикальное озеленение (папка v/)'},
+    'p': {'name': 'Часть', 'folder': 'p', 'prefix': 'p', 'label': '🧩 Часть (папка p/)'},
 }
 
 LIFEFORM_TO_CLASS = {
@@ -108,6 +110,9 @@ LIFEFORM_TO_CLASS = {
     'живая изгородь': 'h',
     'изгородь': 'h',
     'вертикальное озеленение': 'v',
+    'часть дерева': 'p',
+    'часть': 'p',
+    'фрагмент': 'p',
 }
 
 
@@ -135,6 +140,8 @@ def detect_class_from_filename(fn: str, default: Optional[str] = 't') -> Optiona
             return 'b'
         if pfx.startswith(('anthro', 'antrop')):
             return 'a'
+        if pfx.startswith('part'):
+            return 'p'
     for part in reversed(p.parts[:-1]):
         part_lower = part.lower()
         if part_lower in CLASS_CONFIG:
@@ -145,6 +152,8 @@ def detect_class_from_filename(fn: str, default: Optional[str] = 't') -> Optiona
             return 'b'
         if part_lower.startswith(('anthro', 'antrop')):
             return 'a'
+        if part_lower.startswith('part'):
+            return 'p'
     return default
 
 
@@ -163,6 +172,107 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return res if np.isfinite(res) else default
     except (ValueError, TypeError):
         return default
+
+
+def merge_las_files(las_paths: List[Path], out_path: Path) -> int:
+    """
+    Объединяет несколько облаков точек (.las / .laz) в один файл с сохранением
+    мировых координат, цвета RGB, интенсивности и дополнительных полей заголовка
+    (включая пользовательские атрибуты вроде treeID). Возвращает число точек.
+    """
+    import laspy
+
+    paths = [Path(p) for p in (las_paths or [])]
+    if len(paths) < 2:
+        raise ValueError("Для объединения необходимо минимум два файла облаков точек.")
+    for p in paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"Файл облака точек не найден: {p}")
+
+    clouds = [laspy.read(str(p)) for p in paths]
+    counts = [len(c.x) for c in clouds]
+    total_n = int(sum(counts))
+    if total_n <= 0:
+        raise ValueError("Выбранные облака точек не содержат ни одной точки.")
+
+    xs_parts = [np.asarray(c.x, dtype=np.float64) for c in clouds if len(c.x) > 0]
+    ys_parts = [np.asarray(c.y, dtype=np.float64) for c in clouds if len(c.x) > 0]
+    zs_parts = [np.asarray(c.z, dtype=np.float64) for c in clouds if len(c.x) > 0]
+    all_x = np.concatenate(xs_parts)
+    all_y = np.concatenate(ys_parts)
+    all_z = np.concatenate(zs_parts)
+
+    out_header = clouds[0].header.copy()
+    out_header.point_count = 0
+    try:
+        out_header.number_of_points_by_return[:] = 0
+    except Exception:
+        pass
+
+    base_offsets = np.asarray(clouds[0].header.offsets, dtype=np.float64)
+    base_scales = np.asarray(clouds[0].header.scales, dtype=np.float64)
+    base_scales = np.where(base_scales > 0.0, base_scales, 0.001)
+
+    same_transform = all(
+        np.allclose(np.asarray(c.header.offsets, dtype=np.float64), base_offsets, atol=1e-12, rtol=0.0)
+        and np.allclose(np.asarray(c.header.scales, dtype=np.float64), base_scales, atol=1e-12, rtol=0.0)
+        for c in clouds[1:]
+    )
+
+    mins_xyz = np.array([float(np.min(all_x)), float(np.min(all_y)), float(np.min(all_z))], dtype=np.float64)
+    maxs_xyz = np.array([float(np.max(all_x)), float(np.max(all_y)), float(np.max(all_z))], dtype=np.float64)
+
+    fits_base = False
+    if same_transform:
+        fits_base = all(
+            max(abs(mins_xyz[ax] - base_offsets[ax]), abs(maxs_xyz[ax] - base_offsets[ax])) / base_scales[ax] < 1.9e9
+            for ax in range(3)
+        )
+
+    if fits_base:
+        out_header.offsets = base_offsets
+        out_header.scales = base_scales
+    else:
+        scales_list = []
+        for c in clouds:
+            sc = np.asarray(c.header.scales, dtype=np.float64)
+            scales_list.append(np.where(sc > 0.0, sc, 0.001))
+        chosen_scales = np.minimum.reduce(scales_list)
+        spans = np.maximum(0.0, maxs_xyz - mins_xyz)
+        for ax in range(3):
+            if spans[ax] / chosen_scales[ax] > 1.9e9:
+                chosen_scales[ax] = spans[ax] / 1.0e9
+        out_header.offsets = mins_xyz
+        out_header.scales = chosen_scales
+
+    out_las = laspy.LasData(out_header)
+    out_las.points = laspy.ScaleAwarePointRecord.zeros(total_n, header=out_header)
+    out_las.x = all_x
+    out_las.y = all_y
+    out_las.z = all_z
+
+    out_dims = list(out_las.point_format.dimension_names)
+    for dn in out_dims:
+        if dn in ("X", "Y", "Z"):
+            continue
+        cursor = 0
+        for c, n_c in zip(clouds, counts):
+            if n_c <= 0:
+                continue
+            if dn in c.point_format.dimension_names:
+                try:
+                    out_las[dn][cursor : cursor + n_c] = c[dn]
+                except Exception:
+                    try:
+                        out_las[dn][cursor : cursor + n_c] = np.asarray(c[dn])
+                    except Exception:
+                        pass
+            cursor += n_c
+
+    out_las.update_header()
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    out_las.write(str(out_path))
+    return total_n
 
 
 class TreeTableModel(QtCore.QAbstractTableModel):
@@ -486,6 +596,8 @@ class ProjectDataManager:
         self.las_index: Dict[str, Path] = {}          # stem / filename -> Path to .las
         self.photo_index: Dict[str, List[Path]] = {}   # stem / filename -> List of photo Paths
         self.mask_index: Dict[str, Path] = {}          # stem / filename -> Path to _mask.png
+        self.scene_cloud_path: Optional[Path] = None   # Полное исходное облако сцены в корне проекта
+        self._root_cloud_candidates: List[Path] = []
         self.camera_meta: Dict[str, Any] = {}          # photo_path -> camera intrinsics, T, yaw
         self.camera_meta_path: Optional[Path] = None   # Path to camera_meta.json
         self._mask_cache: OrderedDict[str, Tuple[QtGui.QPixmap, int]] = OrderedDict()
@@ -494,12 +606,14 @@ class ProjectDataManager:
         self._scan_and_load()
 
     def _rebuild_indexes(self):
-        """Полная переиндексация файлов .las, фотографий и масок на диске."""
+        """Полная переиндексация файлов .las, фотографий, масок и исходного облака сцены на диске."""
         self.las_index.clear()
         self.photo_index.clear()
         self.mask_index.clear()
         self._mask_cache.clear()
         self._mask_cache_bytes = 0
+        self._root_cloud_candidates = []
+        self.scene_cloud_path = None
 
         # Поиск папки photos
         candidate_photos = self.project_dir / "photos"
@@ -510,13 +624,26 @@ class ProjectDataManager:
 
         # Индексация всех .las / .laz файлов
         for root, dirs, files in os.walk(self.project_dir):
-            rel_parts = [p.lower() for p in Path(root).relative_to(self.project_dir).parts]
-            dirs[:] = [d for d in dirs if d.lower() not in ('photos', '__macosx') and not d.lower().startswith('_tmp_ren_')]
-            if any(p in ('photos', '__macosx') or p.startswith('_tmp_ren_') for p in rel_parts):
+            root_path = Path(root)
+            rel_parts = [p.lower() for p in root_path.relative_to(self.project_dir).parts]
+            dirs[:] = [
+                d for d in dirs
+                if d.lower() not in ('photos', '__macosx')
+                and not d.lower().startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+            ]
+            if any(
+                p in ('photos', '__macosx') or p.startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                for p in rel_parts
+            ):
                 continue
+            is_project_root = (root_path == self.project_dir)
             for f in files:
+                if f.startswith('.'):
+                    continue
                 if f.lower().endswith(('.las', '.laz')):
-                    fp = Path(root) / f
+                    fp = root_path / f
+                    if is_project_root:
+                        self._root_cloud_candidates.append(fp)
                     self.las_index[f] = fp
                     self.las_index[fp.stem] = fp
 
@@ -526,8 +653,14 @@ class ProjectDataManager:
             if p_dir and p_dir.exists():
                 for root, dirs, files in os.walk(p_dir):
                     rel_parts = [p.lower() for p in Path(root).relative_to(self.project_dir).parts]
-                    dirs[:] = [d for d in dirs if not d.lower().startswith('_tmp_ren_')]
-                    if any(p.startswith('_tmp_ren_') for p in rel_parts):
+                    dirs[:] = [
+                        d for d in dirs
+                        if not d.lower().startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                    ]
+                    if any(
+                        p.startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                        for p in rel_parts
+                    ):
                         continue
 
                     # Исключаем папку photos/config из поиска фотографий
@@ -593,6 +726,42 @@ class ProjectDataManager:
                     break
                 except Exception as ex_m:
                     print(f"Предупреждение: ошибка чтения {mc.name}: {ex_m}")
+
+        self._detect_scene_cloud()
+
+    def _detect_scene_cloud(self):
+        """
+        Определяет файл полной сцены (.laz / .las) в корне папки проекта рядом с таблицами.
+        Файлы в корне, явно перечисленные как отдельные объекты в таблице FileName, сценой не считаются.
+        """
+        self.scene_cloud_path = None
+        candidates = [p for p in getattr(self, "_root_cloud_candidates", []) if p.exists() and p.is_file()]
+        if not candidates:
+            return
+
+        known_names = set()
+        if self.df is not None and not self.df.empty and 'FileName' in self.df.columns:
+            known_names = {
+                str(val).strip().lower()
+                for val in self.df['FileName'].tolist()
+                if str(val).strip()
+            }
+
+        has_sub_clouds = any(p.parent != self.project_dir for p in self.las_index.values())
+        filtered: List[Path] = []
+        for p in candidates:
+            if known_names:
+                if p.name.lower() not in known_names:
+                    filtered.append(p)
+            else:
+                if has_sub_clouds or not re.match(r'^(t|b|a|g|f|m|h|v|p)_\d+$', p.stem.lower()):
+                    filtered.append(p)
+
+        if not filtered:
+            return
+
+        # Приоритетно выбираем самый крупный .laz / .las файл в корне проекта
+        self.scene_cloud_path = max(filtered, key=lambda p: p.stat().st_size)
 
     @staticmethod
     def _read_csv_auto(csv_path: Path) -> Optional[pd.DataFrame]:
@@ -702,30 +871,47 @@ class ProjectDataManager:
             except Exception:
                 pass
 
+        # Определяем полное облако сцены после загрузки таблицы, чтобы исключить объекты из таблицы
+        self._detect_scene_cloud()
+
         # Если таблиц нет вообще, создаем таблицу из найденных .las файлов
         if not loaded or self.df.empty:
+            scene_resolved = None
+            if self.scene_cloud_path is not None:
+                try:
+                    scene_resolved = self.scene_cloud_path.resolve()
+                except Exception:
+                    scene_resolved = self.scene_cloud_path
             rows = []
             for fname, las_p in sorted(self.las_index.items()):
-                if '.' in fname: # Только полные имена файлов
-                    lform = get_lifeform_name_for_filename(fname)
-                    rows.append({
-                        'FileName': fname,
-                        'LifeForm': lform,
-                        'Species': '',
-                        'Diam_cm': 0.0,
-                        'Height_m': 0.0,
-                        'Crown_Area_m2': 0.0,
-                        'Status': 'Хорошее',
-                        'Habitus': '',
-                        'Crown_Defects': '',
-                        'Stem_Defects': '',
-                        'Comment': '',
-                        'X': 0.0,
-                        'Y': 0.0,
-                        'Lat': 0.0,
-                        'Lon': 0.0,
-                        'photos': ''
-                    })
+                if '.' not in fname:  # Только полные имена файлов
+                    continue
+                if scene_resolved is not None:
+                    try:
+                        if las_p.resolve() == scene_resolved:
+                            continue
+                    except Exception:
+                        if las_p == self.scene_cloud_path:
+                            continue
+                lform = get_lifeform_name_for_filename(fname)
+                rows.append({
+                    'FileName': fname,
+                    'LifeForm': lform,
+                    'Species': '',
+                    'Diam_cm': 0.0,
+                    'Height_m': 0.0,
+                    'Crown_Area_m2': 0.0,
+                    'Status': 'Хорошее',
+                    'Habitus': '',
+                    'Crown_Defects': '',
+                    'Stem_Defects': '',
+                    'Comment': '',
+                    'X': 0.0,
+                    'Y': 0.0,
+                    'Lat': 0.0,
+                    'Lon': 0.0,
+                    'photos': ''
+                })
             self.df = pd.DataFrame(rows)
 
         # Гарантируем наличие необходимых колонок
@@ -1606,6 +1792,320 @@ class ProjectDataManager:
 
         return True, f"Успешно перенумеровано {len(self.df)} объектов. {msg}"
 
+    def merge_parts(
+        self,
+        row_indices: List[int],
+        target_class: str = 't',
+        primary_row: Optional[int] = None,
+        keep_all_photos: bool = True,
+    ) -> Tuple[bool, str, Optional[str]]:
+        """
+        Объединяет несколько частей из раздела 'p' (папка p/) в одно облако точек,
+        сохраняя исходные файлы в скрытой резервной папке .vision_merged_backup_*,
+        пересчитывает высоту/крону/координаты и переносит итог в target_class.
+        Возвращает (ok, message, result_filename).
+        """
+        target_class = str(target_class or 't').strip().lower()
+        if target_class not in CLASS_CONFIG:
+            return False, f"Неизвестный целевой раздел '{target_class}'.", None
+
+        unique_rows: List[int] = []
+        seen_r = set()
+        for r in (row_indices or []):
+            ri = int(r)
+            if ri not in seen_r:
+                seen_r.add(ri)
+                unique_rows.append(ri)
+
+        if len(unique_rows) < 2:
+            return False, "Для объединения выберите минимум 2 части из раздела «Часть (p/)».", None
+
+        for r in unique_rows:
+            if r < 0 or r >= len(self.df):
+                return False, f"Некорректный индекс строки: {r}.", None
+            if self.get_class_of_row(r) != 'p':
+                fn_bad = str(self.df.iloc[r].get('FileName', '') or f"строка {r + 1}")
+                return (
+                    False,
+                    f"Объект «{fn_bad}» не относится к разделу «Часть (p/)». "
+                    "Объединять можно только объекты из папки p/.",
+                    None,
+                )
+
+        if primary_row is None:
+            primary_row = unique_rows[0]
+        else:
+            primary_row = int(primary_row)
+            if primary_row not in seen_r:
+                return False, "Основная часть должна входить в список объединяемых строк.", None
+
+        secondary_rows = [r for r in unique_rows if r != primary_row]
+        ordered_rows = [primary_row] + secondary_rows
+
+        las_by_row: Dict[int, Path] = {}
+        for r in ordered_rows:
+            row_dict = self.df.iloc[r].to_dict()
+            las_p = self.get_las_path_for_row(row_dict)
+            if not las_p or not las_p.is_file():
+                fn_miss = str(row_dict.get('FileName', '') or f"строка {r + 1}")
+                return False, f"Файл облака точек для части «{fn_miss}» не найден на диске.", None
+            las_by_row[r] = las_p
+
+        primary_las = las_by_row[primary_row]
+        secondary_las_paths = [las_by_row[r] for r in secondary_rows]
+
+        target_csv_chk = self.csv_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.csv")
+        target_xlsx_chk = (
+            self.xlsx_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.xlsx")
+            if openpyxl is not None
+            else None
+        )
+        target_gpkg_chk = (
+            self.gpkg_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.gpkg")
+            if gpd is not None
+            else None
+        )
+        lock_err = self._check_paths_writable(
+            [target_csv_chk, target_xlsx_chk, target_gpkg_chk, self.camera_meta_path, primary_las]
+            + secondary_las_paths
+        )
+        if lock_err:
+            return False, lock_err, None
+
+        uid = uuid.uuid4().hex[:8]
+        tmp_merged = primary_las.with_name(
+            f".{primary_las.stem}.tmp_merge_{uid}{primary_las.suffix}"
+        )
+        try:
+            total_pts = merge_las_files([las_by_row[r] for r in ordered_rows], tmp_merged)
+        except Exception as e:
+            try:
+                tmp_merged.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False, f"Не удалось объединить облака точек: {e}", None
+
+        # Сбор фотографий и кандидатов масок до перемещения файлов
+        primary_dict = self.df.iloc[primary_row].to_dict()
+        merged_photos: List[Path] = []
+        seen_photo_keys = set()
+
+        def _add_photo_unique(p: Path):
+            try:
+                key = str(p.resolve()).lower()
+            except OSError:
+                key = str(p).lower()
+            if key not in seen_photo_keys:
+                seen_photo_keys.add(key)
+                merged_photos.append(p)
+
+        for p in self.get_photos_for_row(primary_dict):
+            _add_photo_unique(p)
+
+        photos_base = self.photos_dir or (self.project_dir / "photos")
+        mask_base = photos_base / "mask"
+        secondary_discard_files: List[Path] = []
+
+        for r in secondary_rows:
+            r_dict = self.df.iloc[r].to_dict()
+            sec_photos = self.get_photos_for_row(r_dict)
+            if keep_all_photos:
+                for p in sec_photos:
+                    _add_photo_unique(p)
+            else:
+                for p in sec_photos:
+                    try:
+                        key = str(p.resolve()).lower()
+                    except OSError:
+                        key = str(p).lower()
+                    if key not in seen_photo_keys:
+                        secondary_discard_files.append(p)
+                        p_cls = p.parent.name
+                        for ext in ('.png', '.jpg', '.jpeg'):
+                            for cand in (
+                                mask_base / p_cls / f"{p.stem}_mask{ext}",
+                                mask_base / p_cls / f"{p.stem}{ext}",
+                                mask_base / f"{p.stem}_mask{ext}",
+                                mask_base / f"{p.stem}{ext}",
+                                p.with_name(f"{p.stem}_mask{ext}"),
+                            ):
+                                if cand.is_file() and cand not in secondary_discard_files:
+                                    secondary_discard_files.append(cand)
+
+        backup_dir = self.project_dir / f".vision_merged_backup_{time.strftime('%Y%m%d_%H%M%S')}_{uid}"
+        moved_to_backup: List[Tuple[Path, Path]] = []  # (src_orig, dst_in_backup)
+        primary_backup_copy: Optional[Path] = None
+        primary_replaced = False
+        orig_df = self.df.copy()
+
+        def _move_to_backup(src_p: Path):
+            if not src_p.exists():
+                return
+            try:
+                rel = src_p.relative_to(self.project_dir)
+            except ValueError:
+                rel = Path(src_p.name)
+            dst_b = backup_dir / rel
+            dst_b.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src_p), str(dst_b))
+            moved_to_backup.append((src_p, dst_b))
+
+        def _rollback_backup():
+            if primary_replaced and primary_backup_copy is not None and primary_backup_copy.is_file():
+                try:
+                    primary_las.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(primary_backup_copy), str(primary_las))
+                except Exception:
+                    pass
+            for orig_s, b_dst in reversed(moved_to_backup):
+                if b_dst.exists():
+                    try:
+                        orig_s.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(b_dst), str(orig_s))
+                    except Exception:
+                        pass
+            try:
+                if backup_dir.exists():
+                    shutil.rmtree(str(backup_dir), ignore_errors=True)
+            except Exception:
+                pass
+            self.df = orig_df
+            self._rebuild_indexes()
+
+        try:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                rel_prim = primary_las.relative_to(self.project_dir)
+            except ValueError:
+                rel_prim = Path(primary_las.name)
+            primary_backup_copy = backup_dir / rel_prim
+            primary_backup_copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(primary_las), str(primary_backup_copy))
+
+            prim_bak = primary_las.with_suffix(primary_las.suffix + '.bak')
+            if prim_bak.is_file():
+                _move_to_backup(prim_bak)
+
+            os.replace(str(tmp_merged), str(primary_las))
+            primary_replaced = True
+
+            for sec_las in secondary_las_paths:
+                _move_to_backup(sec_las)
+                sec_bak = sec_las.with_suffix(sec_las.suffix + '.bak')
+                if sec_bak.is_file():
+                    _move_to_backup(sec_bak)
+
+            for disc_p in secondary_discard_files:
+                _move_to_backup(disc_p)
+
+            # Объединение атрибутов в основной строке
+            prim_label = self.df.index[primary_row]
+            for text_col in ('Species', 'Status', 'Habitus', 'Crown_Defects', 'Stem_Defects'):
+                if text_col not in self.df.columns:
+                    continue
+                curr_v = str(self.df.at[prim_label, text_col] or '').strip()
+                if curr_v.lower() in ('nan', 'none'):
+                    curr_v = ''
+                if not curr_v:
+                    for sr in secondary_rows:
+                        cand_v = str(self.df.iloc[sr].get(text_col, '') or '').strip()
+                        if cand_v and cand_v.lower() not in ('nan', 'none'):
+                            if self.df[text_col].dtype != object:
+                                self.df[text_col] = self.df[text_col].astype(object)
+                            self.df.at[prim_label, text_col] = cand_v
+                            break
+
+            if 'Comment' in self.df.columns:
+                comments: List[str] = []
+                for rr in ordered_rows:
+                    cv = str(self.df.iloc[rr].get('Comment', '') or '').strip()
+                    if cv and cv.lower() not in ('nan', 'none') and cv not in comments:
+                        comments.append(cv)
+                if comments:
+                    if self.df['Comment'].dtype != object:
+                        self.df['Comment'] = self.df['Comment'].astype(object)
+                    self.df.at[prim_label, 'Comment'] = "; ".join(comments)
+
+            if 'Diam_cm' in self.df.columns:
+                d_prim = _safe_float(self.df.at[prim_label, 'Diam_cm'], 0.0)
+                if d_prim <= 0.0:
+                    d_cands = [_safe_float(self.df.iloc[sr].get('Diam_cm', 0.0), 0.0) for sr in secondary_rows]
+                    best_d = max(d_cands) if d_cands else 0.0
+                    if best_d > 0.0:
+                        self.df.at[prim_label, 'Diam_cm'] = best_d
+
+            def _valid_latlon(lat_v, lon_v) -> bool:
+                la = self._safe_coord_float(lat_v)
+                lo = self._safe_coord_float(lon_v)
+                return bool(
+                    la is not None and lo is not None
+                    and abs(la) <= 90.0 and abs(lo) <= 180.0
+                    and not (abs(la) < 1e-9 and abs(lo) < 1e-9)
+                )
+
+            if 'Lat' in self.df.columns and 'Lon' in self.df.columns:
+                if not _valid_latlon(self.df.at[prim_label, 'Lat'], self.df.at[prim_label, 'Lon']):
+                    for sr in secondary_rows:
+                        sla = self.df.iloc[sr].get('Lat')
+                        slo = self.df.iloc[sr].get('Lon')
+                        if _valid_latlon(sla, slo):
+                            self.df.at[prim_label, 'Lat'] = sla
+                            self.df.at[prim_label, 'Lon'] = slo
+                            if 'geometry' in self.df.columns:
+                                self.df.at[prim_label, 'geometry'] = self.df.iloc[sr].get('geometry')
+                            break
+
+            if 'photos' in self.df.columns:
+                if self.df['photos'].dtype != object:
+                    self.df['photos'] = self.df['photos'].astype(object)
+                if merged_photos:
+                    rel_list = []
+                    for ph in merged_photos:
+                        try:
+                            rel_list.append(ph.relative_to(self.project_dir).as_posix())
+                        except ValueError:
+                            rel_list.append(ph.as_posix())
+                    self.df.at[prim_label, 'photos'] = "; ".join(rel_list)
+                else:
+                    self.df.at[prim_label, 'photos'] = ""
+
+            if 'LifeForm' in self.df.columns:
+                if self.df['LifeForm'].dtype != object:
+                    self.df['LifeForm'] = self.df['LifeForm'].astype(object)
+                self.df.at[prim_label, 'LifeForm'] = CLASS_CONFIG[target_class]['name']
+
+            drop_labels = [self.df.index[sr] for sr in secondary_rows]
+            self.df = self.df.drop(index=drop_labels).reset_index(drop=True)
+            rem_before = sum(1 for sr in secondary_rows if sr < primary_row)
+            new_primary_idx = primary_row - rem_before
+
+            self._rebuild_indexes()
+            self.recalculate_row_geometry_from_las(new_primary_idx, only_missing=False)
+
+            ok_ren, msg_ren = self.renumber_all_objects(target_class_override={new_primary_idx: target_class})
+            if not ok_ren:
+                _rollback_backup()
+                return False, msg_ren, None
+
+            result_filename = (
+                getattr(self, "last_renumber_row_names", {}).get(new_primary_idx)
+                or primary_las.name
+            )
+            return (
+                True,
+                f"Объединено частей: {len(unique_rows)} ({total_pts:,} тчк) → {result_filename}. "
+                f"Исходные файлы сохранены в {backup_dir.name}.",
+                result_filename,
+            )
+        except Exception as e:
+            _rollback_backup()
+            return False, f"Ошибка при объединении частей: {e}", None
+        finally:
+            try:
+                tmp_merged.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _check_paths_writable(self, paths: List[Optional[Path]]) -> Optional[str]:
         """Проверяет доступность существующих файлов для записи до изменения данных на диске."""
         for p in paths:
@@ -1711,7 +2211,7 @@ class ProjectDataManager:
 
                 if gdf_to_save is not None:
                     if gdf_to_save.crs is None and 'WGS' in target_gpkg.name:
-                        gdf_to_save.set_crs("EPSG:4326", inplace=True)
+                        gdf_to_save = gdf_to_save.set_crs("EPSG:4326")
                     tmp_gpkg = target_gpkg.with_name(f".{target_gpkg.stem}.tmp_{uid}.gpkg")
                     with warnings.catch_warnings():
                         warnings.filterwarnings("ignore", message=r".*'crs' was not provided.*", category=UserWarning)

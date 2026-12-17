@@ -4,10 +4,6 @@ from collections import OrderedDict
 from PyQt6 import QtWidgets, QtCore, QtGui
 from ui_common import HorizontalScrollArea
 from icons import get_icon, get_pixmap
-try:
-    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-except ImportError:
-    QOpenGLWidget = None
 
 _UNSET = object()
 
@@ -73,9 +69,9 @@ def clear_photo_cache():
 
 class PhotoGraphicsView(QtWidgets.QGraphicsView):
     """
-    Высокопроизводительный интерактивный холст просмотра фотографии с аппаратным
-    ускорением через QOpenGLWidget, панорамированием (drag), мгновенным и плавным
-    зумом колесом мыши вокруг курсора без лагов, автоподгонкой и наложением маски.
+    Высокопроизводительный интерактивный холст просмотра фотографии с плавным
+    панорамированием (перетаскиванием), мгновенным масштабированием колесом мыши
+    вокруг курсора без задержек, автоподгонкой и наложением маски.
     """
     @staticmethod
     def _load_pixmap_exif_safe(path: Union[str, Path]) -> QtGui.QPixmap:
@@ -221,7 +217,7 @@ class PhotoGraphicsView(QtWidgets.QGraphicsView):
 class PhotoViewer(QtWidgets.QWidget):
     """
     Виджет отображения фотографий дерева с переключением между ракурсами
-    и функцией наложения маски облака точек по кнопке 'Вписать'.
+    и функцией наложения маски облака точек по кнопке 'Наложить маску'.
     """
     photo_changed = QtCore.pyqtSignal(int, str)  # index, path
     dock_toggle_requested = QtCore.pyqtSignal()

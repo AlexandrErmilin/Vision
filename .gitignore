@@ -10,6 +10,7 @@ __pycache__/
 # Артефакты сборки
 build/
 dist/
+release_notes.md
 *.log
 
 # Локальные данные проектов, резервные копии и архивы
@@ -24,3 +25,16 @@ Project/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Сборочные и локальные файлы Android-проекта
+Android/local.properties
+Android/.gradle/
+Android/.kotlin/
+Android/.cxx/
+Android/build/
+Android/app/build/
+Android/captures/
+Android/*.iml
+Android/.idea/
+Android/*.apk
+Android/*.aab

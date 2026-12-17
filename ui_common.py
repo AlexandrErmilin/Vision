@@ -238,6 +238,37 @@ QListView::item:selected {
 QListView::item:hover {
     background-color: #2b2d3c;
 }
+QTabWidget::pane {
+    border: 1px solid #2b2d3c;
+    background-color: #16171d;
+}
+QTabBar::tab {
+    background-color: #1f2029;
+    color: #adb5bd;
+    border: 1px solid #2b2d3c;
+    padding: 5px 12px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    margin-right: 2px;
+}
+QTabBar::tab:selected {
+    background-color: #272936;
+    color: #ffffff;
+    border-bottom-color: #272936;
+    font-weight: bold;
+}
+QTableWidget {
+    background-color: #1a1b23;
+    alternate-background-color: #1e1f29;
+    gridline-color: #2b2d3c;
+    border: 1px solid #2b2d3c;
+    color: #e0e1dd;
+    selection-background-color: #3a86ff;
+    selection-color: #ffffff;
+}
+QCheckBox {
+    spacing: 6px;
+}
 """
 
 LIGHT_STYLESHEET = """
@@ -479,6 +510,37 @@ QListView::item:selected {
 QListView::item:hover {
     background-color: #e9ecef;
 }
+QTabWidget::pane {
+    border: 1px solid #dee2e6;
+    background-color: #f4f6f9;
+}
+QTabBar::tab {
+    background-color: #e9ecef;
+    color: #495057;
+    border: 1px solid #dee2e6;
+    padding: 5px 12px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    margin-right: 2px;
+}
+QTabBar::tab:selected {
+    background-color: #ffffff;
+    color: #212529;
+    border-bottom-color: #ffffff;
+    font-weight: bold;
+}
+QTableWidget {
+    background-color: #ffffff;
+    alternate-background-color: #f8f9fa;
+    gridline-color: #e9ecef;
+    border: 1px solid #dee2e6;
+    color: #212529;
+    selection-background-color: #1971c2;
+    selection-color: #ffffff;
+}
+QCheckBox {
+    spacing: 6px;
+}
 """
 
 
@@ -651,6 +713,8 @@ class EditableDropdown(QtWidgets.QComboBox):
         super().__init__(parent)
         self.setEditable(True)
         self.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(10)
         super().setCompleter(None)
 
         self._items = []

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Ствол и крона дерева -->
+    <path
+        android:fillColor="#95D5B2"
+        android:pathData="M54,23L35,51h11l-8,14h32l-8,-14h11z" />
+    <path
+        android:fillColor="#D8F3DC"
+        android:pathData="M54,23L41,45h26z" />
+    <path
+        android:fillColor="#F4A261"
+        android:pathData="M50,65h8v17h-8z" />
+    <!-- Контур прицела ориентирования -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#52B788"
+        android:strokeWidth="2.4"
+        android:pathData="M24,36V24h12M72,24h12v12M84,72v12h-12M36,84H24V72" />
+</vector>

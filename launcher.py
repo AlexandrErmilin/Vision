@@ -158,10 +158,17 @@ def _run_self_test(out_json: str) -> int:
         "updater",
         "project_validator",
         "minimap_window",
+        "merge_parts_dialog",
+        "map_basemaps",
+        "map_styles",
+        "user_guide_content",
+        "scene_cloud_index",
         "species_data",
         "attribute_model",
         "photo_viewer",
         "point_cloud_viewer",
+        "ui_common",
+        "icons",
         "vision_app",
     ]
     loaded = []
