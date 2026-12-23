@@ -15,7 +15,10 @@ from PyQt6 import QtWidgets, QtCore, QtGui
 
 from point_cloud_viewer import PointCloudViewer
 from photo_viewer import PhotoViewer
-from attribute_model import TreeTableModel, ProjectDataManager, CLASS_CONFIG, detect_class_from_string, detect_class_from_filename
+from attribute_model import (
+    TreeTableModel, ProjectDataManager, CLASS_CONFIG, SERVICE_RING_SPECS,
+    detect_class_from_string, detect_class_from_filename,
+)
 from species_data import (
     COMMON_SPECIES, STATUS_CHOICES, LIFE_FORMS,
     HABITUS_CHOICES, CROWN_DEFECTS_CHOICES, STEM_DEFECTS_CHOICES,
@@ -109,7 +112,7 @@ RESERVED_SHORTCUTS: Dict[str, str] = {
     "CTRL+S": "Сохранить изменения проекта",
     "CTRL+F": "Перейти к строке поиска",
     "CTRL+M": "Открыть или скрыть окно мини-карты",
-    "CTRL+Z": "Отменить действие ластика облака точек",
+    "CTRL+Z": "Отменить действие ластика или последнее объединение частей",
     "CTRL+Y": "Повторить действие ластика облака точек",
     "CTRL+SHIFT+Z": "Повторить действие ластика облака точек",
     "ALT+SHIFT+BACKSPACE": "Системное сочетание повтора",
@@ -990,6 +993,10 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         self.act_merge_parts.setEnabled(False)
         self.act_merge_parts.triggered.connect(lambda: self.action_merge_parts())
 
+        self.act_undo_merge_parts = menu_file.addAction("Отменить объединение частей (Ctrl+Z)")
+        self.act_undo_merge_parts.setEnabled(False)
+        self.act_undo_merge_parts.triggered.connect(lambda: self.action_undo_merge_parts(confirm=True))
+
         self.act_bindings = menu_file.addAction("Настройка назначения клавиш (породы и свойства)...")
         self.act_bindings.triggered.connect(self.action_open_bindings_dialog)
 
@@ -1207,6 +1214,14 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         self.btn_merge_parts.clicked.connect(lambda: self.action_merge_parts())
         self.btn_merge_parts_action = toolbar.addWidget(self.btn_merge_parts)
         self.btn_merge_parts_action.setVisible(False)
+
+        # Контекстная кнопка отмены последнего объединения частей (видна при наличии шага в стеке отката)
+        self.btn_undo_merge_parts = QtWidgets.QPushButton("Отменить объединение")
+        self.btn_undo_merge_parts.setIcon(get_icon("undo", is_dark=True, size=16))
+        self.btn_undo_merge_parts.setToolTip("Отменить последнее объединение частей (Ctrl+Z)")
+        self.btn_undo_merge_parts.clicked.connect(lambda: self.action_undo_merge_parts(confirm=True))
+        self.btn_undo_merge_parts_action = toolbar.addWidget(self.btn_undo_merge_parts)
+        self.btn_undo_merge_parts_action.setVisible(False)
 
         # Кнопка проверки целостности проекта
         self.btn_validate_project = QtWidgets.QPushButton("Проверка")
@@ -1450,7 +1465,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         # Глобальные горячие клавиши (работают и при откреплённых окнах облака/фото/карты)
         sh_undo = QtGui.QShortcut(QtGui.QKeySequence.StandardKey.Undo, self)
         sh_undo.setContext(QtCore.Qt.ShortcutContext.ApplicationShortcut)
-        sh_undo.activated.connect(lambda: _safe_call(self.point_cloud_view.undo_eraser))
+        sh_undo.activated.connect(lambda: _safe_call(self._action_global_undo))
 
         # Ctrl+Y / Ctrl+Shift+Z - безопасный повтор отмененного мазка ластика (без дублирования Ctrl+Y)
         redo_keys = list(QtGui.QKeySequence.keyBindings(QtGui.QKeySequence.StandardKey.Redo))
@@ -1825,6 +1840,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             if self.point_cloud_view.has_unsaved_changes():
                 self.point_cloud_view.save_cleaned_las(show_dialog=False)
             self.point_cloud_view.set_scene_cloud(None)
+            self.point_cloud_view.set_service_rings(None, has_project_services=False)
             self.point_cloud_view.load_las(None)
 
         if getattr(self, "photo_view", None):
@@ -1850,6 +1866,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             self.photo_view.set_project_manager(self.project_manager)
             if getattr(self, "point_cloud_view", None):
                 self.point_cloud_view.set_scene_cloud(self.project_manager.scene_cloud_path)
+                self.point_cloud_view.set_project_has_service_rings(self.project_manager.has_service_rings())
 
             old_model = self.table_model
             old_proxy = self.proxy_model
@@ -2079,9 +2096,10 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         curr_num = proxy_idx.row() + 1
         self.lbl_tree_counter.setText(f"Объект: {curr_num} / {total_rows}")
 
-        # 1. Загрузка 3D облака точек
+        # 1. Загрузка 3D облака точек и окружностей ствола из Services/
         las_path = self.project_manager.get_las_path_for_row(row_dict)
         self.point_cloud_view.load_las(las_path)
+        self._sync_service_rings_for_row(row_dict)
 
         # 2. Загрузка фотографий и связка с файлом .las для маски
         photos = self.project_manager.get_photos_for_row(row_dict)
@@ -2224,6 +2242,26 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         target_c = 'b' if curr_c == 't' else 't'
         self.change_current_object_class(target_c)
 
+    def _sync_service_rings_for_row(self, row_dict: Optional[dict]):
+        """Синхронизирует 3D-окружности ствола из папки Services/ для выбранного объекта."""
+        if not self.project_manager or not getattr(self, "point_cloud_view", None):
+            return
+        has_svc = self.project_manager.has_service_rings()
+        if not row_dict:
+            self.point_cloud_view.set_service_rings(None, has_project_services=has_svc)
+            return
+        rings = self.project_manager.get_service_rings_for_row(row_dict)
+        ring_counts = {
+            spec["key"]: row_dict.get(spec["col_name"])
+            for spec in SERVICE_RING_SPECS
+            if spec["col_name"] in row_dict
+        }
+        self.point_cloud_view.set_service_rings(
+            rings,
+            has_project_services=has_svc,
+            ring_counts=ring_counts,
+        )
+
     def _restore_row_view_after_cancel(self, row_idx: int):
         """Восстанавливает 3D облако, фото и поля инспектора после неудавшегося переноса класса/перенумерации."""
         if not self.project_manager or not self.table_model:
@@ -2232,6 +2270,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             row_dict = self.table_model.get_row_dict(row_idx)
             las_path = self.project_manager.get_las_path_for_row(row_dict)
             self.point_cloud_view.load_las(las_path)
+            self._sync_service_rings_for_row(row_dict)
             photos = self.project_manager.get_photos_for_row(row_dict)
             self.photo_view.set_photos(photos, las_path=las_path)
             self._sync_inspector_from_row(row_dict)
@@ -2422,6 +2461,149 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             self.btn_merge_parts_action.setVisible(can_merge)
         if hasattr(self, "act_merge_parts"):
             self.act_merge_parts.setEnabled(can_merge)
+
+        undo_info = (
+            self.project_manager.peek_merge_undo_info()
+            if self.project_manager and hasattr(self.project_manager, "peek_merge_undo_info")
+            else None
+        )
+        can_undo = undo_info is not None
+        if can_undo:
+            depth = int(undo_info.get("stack_depth", 1))
+            res_fn = str(undo_info.get("result_filename", "") or "")
+            src_list = ", ".join(undo_info.get("source_filenames", []))
+            btn_text = f"Отменить объединение ({depth})" if depth > 1 else "Отменить объединение"
+            tip_text = f"Отменить объединение {res_fn} → {src_list} (Ctrl+Z)"
+            menu_text = f"Отменить объединение: {res_fn} → {src_list} (Ctrl+Z)"
+        else:
+            btn_text = "Отменить объединение"
+            tip_text = "Отменить последнее объединение частей (Ctrl+Z)"
+            menu_text = "Отменить объединение частей (Ctrl+Z)"
+
+        if hasattr(self, "btn_undo_merge_parts"):
+            self.btn_undo_merge_parts.setText(btn_text)
+            self.btn_undo_merge_parts.setToolTip(tip_text)
+        if hasattr(self, "btn_undo_merge_parts_action"):
+            self.btn_undo_merge_parts_action.setVisible(can_undo)
+        if hasattr(self, "act_undo_merge_parts"):
+            self.act_undo_merge_parts.setEnabled(can_undo)
+            self.act_undo_merge_parts.setText(menu_text)
+
+    def _action_global_undo(self):
+        """Глобальный Ctrl+Z: сначала откатывает ластик 3D-облака, иначе последнее объединение частей."""
+        pcv = getattr(self, "point_cloud_view", None)
+        if pcv is not None and (
+            getattr(pcv, "_is_erasing", False) or len(getattr(pcv, "eraser_undo_stack", [])) > 0
+        ):
+            pcv.undo_eraser()
+            return
+        if self.project_manager is not None and self.project_manager.can_undo_merge():
+            self.action_undo_merge_parts(confirm=True)
+            return
+        if pcv is not None:
+            pcv.undo_eraser()
+
+    def action_undo_merge_parts(self, confirm: bool = True) -> bool:
+        """Откатывает последнее объединение частей (файлы, Services/, camera_meta.json и таблицы)."""
+        if not self.project_manager or not self.table_model:
+            return False
+        info = self.project_manager.peek_merge_undo_info()
+        if info is None:
+            return False
+
+        res_fn = str(info.get("result_filename", "") or "")
+        src_fns = list(info.get("source_filenames", []))
+        src_label = ", ".join(src_fns)
+
+        if confirm:
+            lines = [
+                f"Отменить объединение <b>{res_fn}</b> и вернуть исходные части:<br>{src_label}?",
+            ]
+            warnings_txt: List[str] = []
+            if self.project_manager.has_df_changed_since_last_merge(self.table_model.get_dataframe()):
+                warnings_txt.append(
+                    "После объединения в таблицу вносились изменения — при откате таблица вернётся к состоянию до объединения."
+                )
+            if getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes():
+                warnings_txt.append(
+                    "В текущем облаке точек есть несохранённые мазки ластика — они будут сброшены при откате."
+                )
+            if warnings_txt:
+                lines.append("<br>".join(warnings_txt))
+
+            reply = QtWidgets.QMessageBox.question(
+                self,
+                "Отмена объединения частей",
+                "<br><br>".join(lines),
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+                QtWidgets.QMessageBox.StandardButton.Yes,
+            )
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                return False
+
+        curr_row = self._current_row_idx
+        err_msg = None
+        ok_msg = None
+        restored_fns: List[str] = []
+
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        self.statusBar().showMessage("Отмена объединения частей и восстановление файлов...")
+        try:
+            if getattr(self, "_auto_save_timer", None) is not None:
+                self._auto_save_timer.stop()
+            self._pending_auto_save = False
+
+            self.point_cloud_view.load_las(None)
+            self.photo_view.set_photos([])
+
+            ok, msg, restored_fns = self.project_manager.undo_last_merge()
+            if not ok:
+                if msg.startswith("Файлы восстановлены") and self.table_model:
+                    self.table_model.reload_dataframe(self.project_manager.df)
+                    self.table_model.is_dirty = True
+                    self.setWindowTitle(self.windowTitle().replace(" *", "") + " *")
+                    self._update_merge_parts_button_visibility()
+                    self._refresh_minimap_points(auto_fit=False)
+                else:
+                    self._restore_row_view_after_cancel(curr_row)
+                err_msg = msg
+                return False
+
+            if getattr(self, "photo_view", None):
+                self.photo_view.clear_photo_cache()
+
+            self.table_model.reload_dataframe(self.project_manager.df)
+            self.table_model.is_dirty = False
+            self.setWindowTitle(self.windowTitle().replace(" *", ""))
+            if self.current_project_dir is not None:
+                self.lbl_project_info.setText(
+                    f"Проект: {self.current_project_dir.name} ({len(self.project_manager.df)} объектов)"
+                )
+
+            self._update_merge_parts_button_visibility()
+            self._refresh_minimap_points(auto_fit=False)
+
+            target_row = 0
+            if restored_fns and "FileName" in self.project_manager.df.columns:
+                fn_list = [str(fn).strip() for fn in self.project_manager.df["FileName"]]
+                for r_fn in restored_fns:
+                    if r_fn in fn_list:
+                        target_row = fn_list.index(r_fn)
+                        break
+            if self.table_model.rowCount() > 0:
+                self.select_source_row(target_row)
+            else:
+                self._clear_current_selection_ui()
+
+            self.statusBar().showMessage(msg, 7000)
+            ok_msg = msg
+            return True
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            if err_msg:
+                QtWidgets.QMessageBox.critical(self, "Ошибка отмены объединения", err_msg)
+            elif ok_msg:
+                self.statusBar().showMessage(ok_msg, 7000)
 
     def action_merge_parts(self, initial_primary_row: Optional[int] = None):
         """Открывает диалог объединения нескольких частей из раздела p/ в один файл."""
@@ -2823,6 +3005,8 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             self.btn_renumber.setIcon(get_icon("hash", is_dark=is_dark, size=16))
         if hasattr(self, "btn_merge_parts"):
             self.btn_merge_parts.setIcon(get_icon("merge", is_dark=is_dark, size=16))
+        if hasattr(self, "btn_undo_merge_parts"):
+            self.btn_undo_merge_parts.setIcon(get_icon("undo", is_dark=is_dark, size=16))
         if hasattr(self, "btn_validate_project"):
             self.btn_validate_project.setIcon(get_icon("shield-check", is_dark=is_dark, size=16))
         if hasattr(self, "btn_minimap"):
@@ -2913,7 +3097,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             <li><b>Ctrl + F</b> (или <b>Ctrl + А</b>): Перейти к строке поиска</li>
             <li><b>E / У</b>: Включить / выключить ластик облака точек</li>
             <li><b>[ / Х</b> и <b>] / Ъ</b>: Изменить радиус кисти ластика или размер точек</li>
-            <li><b>Ctrl + Z</b> (или <b>Ctrl + Я</b>) / <b>Ctrl + Y</b> (или <b>Ctrl + Н</b>): Отменить / Повторить мазок ластика</li>
+            <li><b>Ctrl + Z</b> (или <b>Ctrl + Я</b>) / <b>Ctrl + Y</b> (или <b>Ctrl + Н</b>): Отменить мазок ластика или последнее объединение частей / Повторить мазок ластика</li>
             <li><b>F1</b>: Открыть подробное руководство пользователя</li>
             <li><b>F2</b>: Редактировать текущую ячейку таблицы</li>
             <li><b>F10</b>: Переключение темы оформления (Светлая / Тёмная)</li>
@@ -3219,6 +3403,10 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             settings.setValue("pc_grid_step_idx", pcv.combo_grid_step.currentIndex())
             settings.setValue("pc_scene_overlay_radius", float(pcv.scene_overlay_radius))
             settings.setValue("pc_scene_overlay_color_mode", str(pcv.scene_overlay_color_mode))
+            settings.setValue("pc_service_rings_enabled", bool(pcv.service_rings_enabled))
+            settings.setValue("pc_service_ring_best", bool(pcv.service_ring_layers.get("best", True)))
+            settings.setValue("pc_service_ring_plus2cm", bool(pcv.service_ring_layers.get("plus2cm", False)))
+            settings.setValue("pc_service_ring_plus4cm", bool(pcv.service_ring_layers.get("plus4cm", False)))
 
         if getattr(self, "current_project_dir", None) is not None:
             settings.setValue("last_project_dir", str(self.current_project_dir))
@@ -3302,6 +3490,21 @@ class VisionMainWindow(QtWidgets.QMainWindow):
                 sc_col = settings.value("pc_scene_overlay_color_mode")
                 if sc_col is not None:
                     pcv.set_scene_overlay_color_mode(str(sc_col))
+            except Exception:
+                pass
+            try:
+                def _to_bool(v, default_val: bool) -> bool:
+                    if v is None:
+                        return default_val
+                    if isinstance(v, bool):
+                        return v
+                    return str(v).lower() in ("true", "1", "yes")
+
+                sr_en = _to_bool(settings.value("pc_service_rings_enabled"), True)
+                sr_best = _to_bool(settings.value("pc_service_ring_best"), True)
+                sr_p2 = _to_bool(settings.value("pc_service_ring_plus2cm"), False)
+                sr_p4 = _to_bool(settings.value("pc_service_ring_plus4cm"), False)
+                pcv.set_service_rings_prefs(sr_en, sr_best, sr_p2, sr_p4)
             except Exception:
                 pass
 
@@ -3531,7 +3734,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
 
         if has_ctrl and not has_alt and not has_meta:
             if canon == "Ctrl+Z":
-                self.point_cloud_view.undo_eraser()
+                self._action_global_undo()
                 return True
             if canon in ("Ctrl+Y", "Ctrl+Shift+Z"):
                 self.point_cloud_view.redo_eraser()

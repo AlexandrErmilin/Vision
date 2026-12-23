@@ -13,7 +13,7 @@ import time
 import uuid
 import shutil
 from pathlib import Path
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple, List, Dict, Any
 import numpy as np
 import laspy
 
@@ -24,6 +24,7 @@ from vtkmodules.vtkRenderingCore import vtkBillboardTextActor3D
 
 from ui_common import HorizontalScrollArea
 from icons import get_icon
+from attribute_model import SERVICE_RING_SPECS
 from scene_cloud_index import (
     SceneCloudIndex,
     SceneIndexBuildWorker,
@@ -122,6 +123,20 @@ class PointCloudViewer(QtWidgets.QWidget):
         self._scene_radius_timer.setSingleShot(True)
         self._scene_radius_timer.setInterval(65)
         self._scene_radius_timer.timeout.connect(self._apply_scene_radius_query)
+
+        # Наложение наилучших окружностей ствола из папки Services/ (Auto_Pipeline_Lite)
+        self._project_has_service_rings: bool = False
+        self.service_rings_enabled: bool = True
+        self.service_ring_layers: Dict[str, bool] = {
+            "best": True,
+            "plus2cm": False,
+            "plus4cm": False,
+        }
+        self._current_service_ring_paths: Dict[str, Path] = {}
+        self._current_service_ring_counts: Dict[str, Any] = {}
+        self._service_ring_data: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        self._best_ring_z_rel: Optional[float] = None
+        self._best_ring_diam_cm: Optional[float] = None
 
         self._init_ui()
 
@@ -528,6 +543,75 @@ class PointCloudViewer(QtWidgets.QWidget):
         main_layout.addWidget(self.scroll_scene)
 
         # -----------------------------------------------------------------
+        # Панель окружностей ствола из папки Services/ (Auto_Pipeline_Lite)
+        # -----------------------------------------------------------------
+        self.bar_services = QtWidgets.QWidget()
+        self.bar_services.setObjectName("bar_services")
+        self.bar_services.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        layout_services = QtWidgets.QHBoxLayout(self.bar_services)
+        layout_services.setContentsMargins(6, 3, 6, 3)
+        layout_services.setSpacing(8)
+        layout_services.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+
+        self.btn_service_rings = QtWidgets.QPushButton("Окружности (Services)")
+        self.btn_service_rings.setCheckable(True)
+        self.btn_service_rings.setChecked(self.service_rings_enabled)
+        self.btn_service_rings.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.btn_service_rings.setMinimumWidth(
+            self.btn_service_rings.fontMetrics().horizontalAdvance("Окружности (Services)") + 74
+        )
+        self.btn_service_rings.setToolTip(
+            "Показывать 3D-окружности ствола из папки Services/ проекта (Auto_Pipeline_Lite)"
+        )
+        self.btn_service_rings.toggled.connect(self._on_service_rings_toggled)
+        layout_services.addWidget(self.btn_service_rings)
+
+        self.chk_ring_best = QtWidgets.QCheckBox("Лучшая")
+        self.chk_ring_best.setChecked(self.service_ring_layers["best"])
+        self.chk_ring_best.setToolTip("01_Best_Ring — лучшая окружность ствола (D ± 1 см)")
+        self.chk_ring_best.toggled.connect(lambda checked: self._on_service_ring_layer_toggled("best", checked))
+        layout_services.addWidget(self.chk_ring_best)
+
+        self.chk_ring_plus2cm = QtWidgets.QCheckBox("+2 см")
+        self.chk_ring_plus2cm.setChecked(self.service_ring_layers["plus2cm"])
+        self.chk_ring_plus2cm.setToolTip("02_Ring_Plus2cm — кольцо (D + 2 см) ± 1 см")
+        self.chk_ring_plus2cm.toggled.connect(lambda checked: self._on_service_ring_layer_toggled("plus2cm", checked))
+        layout_services.addWidget(self.chk_ring_plus2cm)
+
+        self.chk_ring_plus4cm = QtWidgets.QCheckBox("+4 см")
+        self.chk_ring_plus4cm.setChecked(self.service_ring_layers["plus4cm"])
+        self.chk_ring_plus4cm.setToolTip("03_Ring_Plus4cm — кольцо (D + 4 см) ± 1 см")
+        self.chk_ring_plus4cm.toggled.connect(lambda checked: self._on_service_ring_layer_toggled("plus4cm", checked))
+        layout_services.addWidget(self.chk_ring_plus4cm)
+
+        self.btn_focus_service_ring = QtWidgets.QPushButton("На кольцо")
+        self.btn_focus_service_ring.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.btn_focus_service_ring.setToolTip(
+            "Переключить горизонтальный срез на высоту лучшей окружности и открыть вид сверху"
+        )
+        self.btn_focus_service_ring.setEnabled(False)
+        self.btn_focus_service_ring.clicked.connect(self._on_focus_service_ring_clicked)
+        layout_services.addWidget(self.btn_focus_service_ring)
+
+        self.lbl_service_rings_info = QtWidgets.QLabel("")
+        self.lbl_service_rings_info.setStyleSheet("color: #8d99ae; font-size: 11px;")
+        layout_services.addWidget(self.lbl_service_rings_info)
+
+        layout_services.addStretch()
+
+        self.scroll_services = HorizontalScrollArea(self)
+        self.scroll_services.setWidget(self.bar_services)
+        self.scroll_services.setFixedHeight(max(42, self.bar_services.sizeHint().height() + 8))
+        self.scroll_services.setVisible(False)
+        main_layout.addWidget(self.scroll_services)
+
+        # -----------------------------------------------------------------
         # PyVista QtInteractor (3D сцена)
         # -----------------------------------------------------------------
         self.plotter = QtInteractor(self, auto_update=False)
@@ -594,6 +678,15 @@ class PointCloudViewer(QtWidgets.QWidget):
                 if ov_active
                 else get_icon("layers", is_dark=is_dark, size=16)
             )
+        if hasattr(self, "btn_service_rings"):
+            sr_active = getattr(self, "service_rings_enabled", True)
+            self.btn_service_rings.setIcon(
+                get_icon("target", color="#ffffff", size=16)
+                if sr_active
+                else get_icon("target", is_dark=is_dark, size=16)
+            )
+        if hasattr(self, "btn_focus_service_ring"):
+            self.btn_focus_service_ring.setIcon(get_icon("view-top", is_dark=is_dark, size=16))
 
     def set_dark_theme(self, is_dark: bool):
         """Адаптирует панели под светлую/тёмную тему, сохраняя чёрный фон 3D сцены."""
@@ -607,6 +700,8 @@ class PointCloudViewer(QtWidgets.QWidget):
             self.scroll_eraser.set_dark_theme(is_dark)
         if hasattr(self, "scroll_scene"):
             self.scroll_scene.set_dark_theme(is_dark)
+        if hasattr(self, "scroll_services"):
+            self.scroll_services.set_dark_theme(is_dark)
         if is_dark:
             self.bar_top.setStyleSheet("background-color: #20222e; border-bottom: 1px solid #2d2f3d; padding: 2px;")
             self.bar_slice.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
@@ -614,8 +709,24 @@ class PointCloudViewer(QtWidgets.QWidget):
                 self.bar_eraser.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
             if hasattr(self, "bar_scene"):
                 self.bar_scene.setStyleSheet("background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px;")
+            if hasattr(self, "bar_services"):
+                self.bar_services.setStyleSheet("QWidget#bar_services { background-color: #1a1c26; border-bottom: 1px solid #2d2f3d; padding: 2px; }")
             if hasattr(self, "lbl_scene_info"):
                 self.lbl_scene_info.setStyleSheet("color: #8d99ae; font-size: 11px;")
+            if hasattr(self, "lbl_service_rings_info"):
+                self.lbl_service_rings_info.setStyleSheet("background: transparent; color: #8d99ae; font-size: 11px; font-family: Consolas, monospace;")
+            if hasattr(self, "btn_service_rings"):
+                self.btn_service_rings.setStyleSheet(
+                    "QPushButton { padding: 3px 10px; } "
+                    "QPushButton:checked { background-color: #1b6b45; color: #ffffff; font-weight: bold; "
+                    "border: 1px solid #52b788; padding: 3px 10px; }"
+                )
+            if hasattr(self, "chk_ring_best"):
+                self.chk_ring_best.setStyleSheet("QCheckBox { color: #52e07c; font-weight: bold; } QCheckBox:disabled { color: #5c6370; }")
+            if hasattr(self, "chk_ring_plus2cm"):
+                self.chk_ring_plus2cm.setStyleSheet("QCheckBox { color: #ffd166; font-weight: bold; } QCheckBox:disabled { color: #5c6370; }")
+            if hasattr(self, "chk_ring_plus4cm"):
+                self.chk_ring_plus4cm.setStyleSheet("QCheckBox { color: #ff6b6b; font-weight: bold; } QCheckBox:disabled { color: #5c6370; }")
             self.lbl_info.setStyleSheet("color: #8d99ae; font-size: 10px;")
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #ffd166; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #3d405b; color: #fff; font-weight: bold; padding: 2px 6px;")
@@ -642,8 +753,24 @@ class PointCloudViewer(QtWidgets.QWidget):
                 self.bar_eraser.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
             if hasattr(self, "bar_scene"):
                 self.bar_scene.setStyleSheet("background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px;")
+            if hasattr(self, "bar_services"):
+                self.bar_services.setStyleSheet("QWidget#bar_services { background-color: #e9ecef; border-bottom: 1px solid #ced4da; padding: 2px; }")
             if hasattr(self, "lbl_scene_info"):
                 self.lbl_scene_info.setStyleSheet("color: #495057; font-size: 11px;")
+            if hasattr(self, "lbl_service_rings_info"):
+                self.lbl_service_rings_info.setStyleSheet("background: transparent; color: #495057; font-size: 11px; font-family: Consolas, monospace;")
+            if hasattr(self, "btn_service_rings"):
+                self.btn_service_rings.setStyleSheet(
+                    "QPushButton { padding: 3px 10px; } "
+                    "QPushButton:checked { background-color: #2d6a4f; color: #ffffff; font-weight: bold; "
+                    "border: 1px solid #40916c; padding: 3px 10px; }"
+                )
+            if hasattr(self, "chk_ring_best"):
+                self.chk_ring_best.setStyleSheet("QCheckBox { color: #1b7a43; font-weight: bold; } QCheckBox:disabled { color: #adb5bd; }")
+            if hasattr(self, "chk_ring_plus2cm"):
+                self.chk_ring_plus2cm.setStyleSheet("QCheckBox { color: #a87400; font-weight: bold; } QCheckBox:disabled { color: #adb5bd; }")
+            if hasattr(self, "chk_ring_plus4cm"):
+                self.chk_ring_plus4cm.setStyleSheet("QCheckBox { color: #c92a2a; font-weight: bold; } QCheckBox:disabled { color: #adb5bd; }")
             self.lbl_info.setStyleSheet("color: #495057; font-size: 10px;")
             self.lbl_measure_result.setStyleSheet("font-weight: bold; color: #d48b00; font-family: Consolas, monospace; font-size: 11px; padding: 0 4px;")
             self.btn_slice_dbh.setStyleSheet("background-color: #ced4da; color: #212529; font-weight: bold; padding: 2px 6px;")
@@ -703,6 +830,11 @@ class PointCloudViewer(QtWidgets.QWidget):
         if self.has_unsaved_changes():
             self.save_cleaned_las(show_dialog=False)
 
+        same_file = (
+            file_path is not None
+            and self.current_las_path is not None
+            and Path(file_path) == Path(self.current_las_path)
+        )
         self.current_las_path = file_path
         self._on_clear_measurements_clicked()
         self.ruler_billboard = None
@@ -717,6 +849,12 @@ class PointCloudViewer(QtWidgets.QWidget):
         self._scene_raw_points = None
         self._scene_raw_rgb = None
         self._scene_raw_intensity = None
+        self._service_ring_data.clear()
+        self._best_ring_z_rel = None
+        self._best_ring_diam_cm = None
+        if file_path is None or not same_file:
+            self._current_service_ring_paths = {}
+            self._current_service_ring_counts = {}
         self._tree_world_center_x = None
         self._tree_world_center_y = None
         self._tree_world_z_min = None
@@ -958,10 +1096,11 @@ class PointCloudViewer(QtWidgets.QWidget):
                 f"Срез ({axis_name}, ±{thick*50:.0f}см): {n_slice:,} / {len(self.raw_points):,} тчк{erased_suffix}"
             )
 
-        # Обновляем подложку и наложение исходного облака
+        # Обновляем подложку, наложение исходного облака и окружности Services/
         if update_grid:
             self._update_grid(render=False)
         self._update_scene_overlay(render=False)
+        self._update_service_rings_overlay(render=False)
         if render:
             self.plotter.render()
 
@@ -1953,6 +2092,10 @@ class PointCloudViewer(QtWidgets.QWidget):
         overlay_actor = self.plotter.actors.get("scene_overlay")
         if overlay_actor and hasattr(overlay_actor, "GetProperty"):
             overlay_actor.GetProperty().SetPointSize(float(max(1, val - 1)))
+        for spec in SERVICE_RING_SPECS:
+            ring_actor = self.plotter.actors.get(f"service_ring_{spec['key']}")
+            if ring_actor and hasattr(ring_actor, "GetProperty"):
+                ring_actor.GetProperty().SetPointSize(float(max(4, val + 2)))
         if actor and hasattr(actor, "GetProperty"):
             actor.GetProperty().SetPointSize(float(val))
             self.plotter.render()
@@ -2967,3 +3110,247 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.plotter.reset_camera_clipping_range()
         if render:
             self.plotter.render()
+
+    # =========================================================================
+    # Наложение окружностей ствола из папки Services/ (Auto_Pipeline_Lite)
+    # =========================================================================
+
+    def _update_service_rings_controls_visibility(self):
+        has_project_svc = bool(getattr(self, "_project_has_service_rings", False))
+        has_any_for_obj = bool(self._current_service_ring_paths)
+        show_bar = has_project_svc or has_any_for_obj
+        if hasattr(self, "scroll_services"):
+            self.scroll_services.setVisible(show_bar)
+        show_layers = show_bar and self.service_rings_enabled
+        chk_map = {
+            "best": getattr(self, "chk_ring_best", None),
+            "plus2cm": getattr(self, "chk_ring_plus2cm", None),
+            "plus4cm": getattr(self, "chk_ring_plus4cm", None),
+        }
+        for key, chk in chk_map.items():
+            if chk is not None:
+                chk.setVisible(show_layers)
+                chk.setEnabled(show_layers and key in self._current_service_ring_paths)
+        if hasattr(self, "btn_focus_service_ring"):
+            self.btn_focus_service_ring.setVisible(show_bar)
+            self.btn_focus_service_ring.setEnabled(has_any_for_obj and self._best_ring_z_rel is not None)
+        if hasattr(self, "lbl_service_rings_info"):
+            self.lbl_service_rings_info.setVisible(show_bar)
+        if hasattr(self, "bar_services"):
+            self.bar_services.adjustSize()
+
+    def set_project_has_service_rings(self, has_services: bool):
+        self._project_has_service_rings = bool(has_services)
+        self._update_service_rings_controls_visibility()
+
+    def set_service_rings(
+        self,
+        rings: Optional[Dict[str, Path]],
+        has_project_services: Optional[bool] = None,
+        ring_counts: Optional[Dict[str, Any]] = None,
+    ):
+        if has_project_services is not None:
+            self._project_has_service_rings = bool(has_project_services)
+        self._current_service_ring_paths = {
+            k: Path(p) for k, p in (rings or {}).items() if p is not None and Path(p).is_file()
+        }
+        self._current_service_ring_counts = dict(ring_counts or {})
+        self._service_ring_data.clear()
+        self._best_ring_z_rel = None
+        self._best_ring_diam_cm = None
+        self._update_service_rings_overlay(render=True)
+
+    def set_service_rings_prefs(self, enabled: bool, best: bool, plus2cm: bool, plus4cm: bool):
+        self.service_rings_enabled = bool(enabled)
+        self.service_ring_layers["best"] = bool(best)
+        self.service_ring_layers["plus2cm"] = bool(plus2cm)
+        self.service_ring_layers["plus4cm"] = bool(plus4cm)
+        if hasattr(self, "btn_service_rings"):
+            self.btn_service_rings.blockSignals(True)
+            self.btn_service_rings.setChecked(self.service_rings_enabled)
+            self.btn_service_rings.blockSignals(False)
+        for key, attr in (
+            ("best", "chk_ring_best"),
+            ("plus2cm", "chk_ring_plus2cm"),
+            ("plus4cm", "chk_ring_plus4cm"),
+        ):
+            chk = getattr(self, attr, None)
+            if chk is not None:
+                chk.blockSignals(True)
+                chk.setChecked(self.service_ring_layers[key])
+                chk.blockSignals(False)
+        self._refresh_icons()
+        if self._current_service_ring_paths and self._tree_world_center_x is not None:
+            self._update_service_rings_overlay(render=True)
+        else:
+            self._update_service_rings_controls_visibility()
+
+    def _on_service_rings_toggled(self, checked: bool):
+        self.service_rings_enabled = bool(checked)
+        self._refresh_icons()
+        self._update_service_rings_overlay(render=True)
+
+    def _on_service_ring_layer_toggled(self, key: str, checked: bool):
+        self.service_ring_layers[key] = bool(checked)
+        self._update_service_rings_overlay(render=True)
+
+    def _load_service_ring_arrays(self, key: str) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        if key in self._service_ring_data:
+            return self._service_ring_data[key]
+        ring_path = self._current_service_ring_paths.get(key)
+        if ring_path is None or not ring_path.is_file() or self._tree_world_center_x is None:
+            return None
+        try:
+            las = laspy.read(str(ring_path))
+            if len(las.x) == 0:
+                return None
+            pts_x = np.asarray(las.x, dtype=np.float64) - self._tree_world_center_x
+            pts_y = np.asarray(las.y, dtype=np.float64) - self._tree_world_center_y
+            pts_z = np.asarray(las.z, dtype=np.float64) - self._tree_world_z_min
+            pts_rel = np.column_stack((pts_x, pts_y, pts_z)).astype(np.float32)
+
+            fallback_rgb = (0, 255, 0)
+            for spec in SERVICE_RING_SPECS:
+                if spec["key"] == key:
+                    fallback_rgb = spec["color_rgb"]
+                    break
+
+            rgb_u8 = None
+            if hasattr(las, "red") and len(las.red) == len(pts_rel):
+                r_raw = np.asarray(las.red, dtype=np.float32)
+                g_raw = np.asarray(las.green, dtype=np.float32)
+                b_raw = np.asarray(las.blue, dtype=np.float32)
+                max_val = max(float(np.max(r_raw)), float(np.max(g_raw)), float(np.max(b_raw)))
+                if max_val > 0.0:
+                    scale_div = 256.0 if max_val > 255.0 else 1.0
+                    rgb_u8 = np.column_stack((
+                        np.clip(r_raw / scale_div, 0, 255).astype(np.uint8),
+                        np.clip(g_raw / scale_div, 0, 255).astype(np.uint8),
+                        np.clip(b_raw / scale_div, 0, 255).astype(np.uint8),
+                    ))
+            if rgb_u8 is None:
+                rgb_u8 = np.tile(np.array(fallback_rgb, dtype=np.uint8), (len(pts_rel), 1))
+
+            self._service_ring_data[key] = (
+                np.ascontiguousarray(pts_rel, dtype=np.float32),
+                np.ascontiguousarray(rgb_u8, dtype=np.uint8),
+            )
+            return self._service_ring_data[key]
+        except Exception:
+            return None
+
+    def _format_service_ring_count(self, val: Any) -> Optional[str]:
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            return None
+        s = str(val).strip()
+        if not s or s.lower() in ("nan", "none"):
+            return None
+        try:
+            f = float(s.replace(",", "."))
+            if not np.isfinite(f):
+                return None
+            return str(int(round(f)))
+        except (ValueError, TypeError):
+            return None
+
+    def _update_service_rings_overlay(self, render: bool = True):
+        if getattr(self, "_is_erasing", False):
+            return
+
+        self._best_ring_z_rel = None
+        self._best_ring_diam_cm = None
+
+        if self._current_service_ring_paths and self._tree_world_center_x is not None:
+            ref_key = "best" if "best" in self._current_service_ring_paths else next(iter(self._current_service_ring_paths))
+            ref_data = self._load_service_ring_arrays(ref_key)
+            if ref_data is not None and len(ref_data[0]) >= 3:
+                pts_ref = ref_data[0]
+                center = np.mean(pts_ref, axis=0)
+                self._best_ring_z_rel = float(center[2])
+                self._best_ring_diam_cm = 200.0 * float(np.median(np.linalg.norm(pts_ref - center, axis=1)))
+
+        for spec in SERVICE_RING_SPECS:
+            key = spec["key"]
+            actor_name = f"service_ring_{key}"
+            should_show = (
+                self.service_rings_enabled
+                and bool(self.service_ring_layers.get(key, False))
+                and key in self._current_service_ring_paths
+                and self._tree_world_center_x is not None
+            )
+            if not should_show:
+                try:
+                    self.plotter.remove_actor(actor_name)
+                except Exception:
+                    pass
+                continue
+            loaded = self._load_service_ring_arrays(key)
+            if loaded is None or len(loaded[0]) == 0:
+                try:
+                    self.plotter.remove_actor(actor_name)
+                except Exception:
+                    pass
+                continue
+            pts_rel, rgb_u8 = loaded
+            ring_mesh = pv.PolyData(pts_rel)
+            ring_mesh["RGB"] = rgb_u8
+            self.plotter.add_mesh(
+                ring_mesh,
+                scalars="RGB",
+                rgb=True,
+                opacity=0.95,
+                point_size=max(4, self.point_size + 2),
+                render_points_as_spheres=True,
+                show_scalar_bar=False,
+                name=actor_name,
+                render=False,
+            )
+
+        if hasattr(self, "lbl_service_rings_info"):
+            if not self._current_service_ring_paths:
+                self.lbl_service_rings_info.setText(
+                    "Нет окружностей для объекта" if self._project_has_service_rings else ""
+                )
+            else:
+                parts: List[str] = []
+                if self._best_ring_diam_cm is not None and self._best_ring_z_rel is not None:
+                    parts.append(f"D≈{self._best_ring_diam_cm:.1f} см (Z={self._best_ring_z_rel:.2f} м)")
+                cnt_parts = [self._format_service_ring_count(self._current_service_ring_counts.get(s["key"])) for s in SERVICE_RING_SPECS]
+                if any(c is not None for c in cnt_parts):
+                    parts.append("Точек: " + " / ".join(c if c is not None else "—" for c in cnt_parts))
+                self.lbl_service_rings_info.setText(" | ".join(parts))
+
+        self._update_service_rings_controls_visibility()
+        if render:
+            self.plotter.render()
+
+    def _on_focus_service_ring_clicked(self):
+        """Переключает горизонтальный срез на высоту лучшей окружности и ориентирует камеру сверху."""
+        if self._best_ring_z_rel is None or self.raw_points is None:
+            return
+        idx_h = self.combo_slice_mode.findData("horizontal")
+        if idx_h >= 0:
+            self.combo_slice_mode.blockSignals(True)
+            self.combo_slice_mode.setCurrentIndex(idx_h)
+            self.combo_slice_mode.blockSignals(False)
+        self.slice_mode = "horizontal"
+        self.slider_slice_pos.setEnabled(True)
+        self.spin_slice_pos.setEnabled(True)
+        self.btn_slice_dbh.setEnabled(True)
+        self.btn_slice_view.setEnabled(True)
+        self._update_slice_ui_visibility()
+        self._update_slice_controls_range()
+
+        z_min = float(self.tree_bounds[4])
+        z_max = float(self.tree_bounds[5])
+        target_z = max(z_min, min(z_max, float(self._best_ring_z_rel)))
+        self.slice_pos = target_z
+        self.spin_slice_pos.blockSignals(True)
+        self.slider_slice_pos.blockSignals(True)
+        self.spin_slice_pos.setValue(target_z)
+        self.slider_slice_pos.setValue(int(round(target_z * 100)))
+        self.spin_slice_pos.blockSignals(False)
+        self.slider_slice_pos.blockSignals(False)
+
+        self._apply_slice_and_render(reset_camera=False, render=False)
+        self.view_top()

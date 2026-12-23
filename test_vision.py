@@ -2152,13 +2152,13 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.5.0, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.5.1, Auto-Updater & Launcher ---")
         import time
         import zipfile
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.5.0"
+        assert ver_mod.APP_VERSION == "2.5.1"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()
@@ -3730,6 +3730,371 @@ def run_vision_tests():
         assert not (laz_proj / "photos" / "p" / "p_0002.jpg").exists()
 
         print("[Pass] Section 33 Merging Parts from p/ verified.")
+
+        # --- Section 34: Services/ Best-Circle Folders (Auto_Pipeline_Lite Integration) ---
+        print("\n--- Testing Section 34: Services/ Best-Circle Folders ---")
+        from attribute_model import COLUMN_HEADERS_RU, SERVICE_RING_SPECS
+
+        def _write_test_service_ring(out_p: Path, cx: float, cy: float, cz: float, radius_m: float, rgb8: tuple, tilt_deg: float = 12.0):
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            ang = np.linspace(0.0, 2.0 * np.pi, 180, endpoint=False)
+            local_chunks = []
+            rgb_chunks = []
+            for r_cur, mult in ((radius_m - 0.01, 0.6), (radius_m, 1.0), (radius_m + 0.01, 0.6)):
+                th = np.deg2rad(tilt_deg)
+                x_l = r_cur * np.cos(ang)
+                y_l = r_cur * np.sin(ang) * np.cos(th)
+                z_l = r_cur * np.sin(ang) * np.sin(th)
+                local_chunks.append(np.column_stack([cx + x_l, cy + y_l, cz + z_l]))
+                c16 = np.array([int(rgb8[0] * mult) * 257, int(rgb8[1] * mult) * 257, int(rgb8[2] * mult) * 257], dtype=np.uint16)
+                rgb_chunks.append(np.tile(c16, (len(ang), 1)))
+            pts = np.vstack(local_chunks)
+            cols = np.vstack(rgb_chunks)
+            hdr = laspy.LasHeader(point_format=7, version="1.4")
+            hdr.scales = [0.001, 0.001, 0.001]
+            hdr.offsets = [cx, cy, cz]
+            ld = laspy.LasData(hdr)
+            ld.x, ld.y, ld.z = pts[:, 0], pts[:, 1], pts[:, 2]
+            ld.red, ld.green, ld.blue = cols[:, 0], cols[:, 1], cols[:, 2]
+            ld.write(str(out_p))
+
+        # Verify Russian column headers for Auto_Pipeline_Lite SERVICE_COLUMNS
+        assert COLUMN_HEADERS_RU["Slant_Angle_deg"] == "Угол наклона (°)"
+        assert COLUMN_HEADERS_RU["Point_Quantity"] == "Точек (лучш.)"
+        assert COLUMN_HEADERS_RU["Point_Quantity_Plus2cm"] == "Точек (+2 см)"
+        assert COLUMN_HEADERS_RU["Point_Quantity_Plus4cm"] == "Точек (+4 см)"
+
+        # Verify table-less project with Services/ creates NO fake rows
+        svc_notable = test_dir / "svc_notable_proj"
+        (svc_notable / "t").mkdir(parents=True, exist_ok=True)
+        create_mock_tree_las(svc_notable / "t" / "t_0001.las", center_x=10.0, center_y=20.0, z_base=5.0, height=8.0)
+        _write_test_service_ring(svc_notable / "Services" / "01_Best_Ring" / "t_0001_best.laz", 10.0, 20.0, 6.3, 0.12, (0, 255, 0))
+        dm_notable = ProjectDataManager(svc_notable)
+        assert len(dm_notable.df) == 1, f"Services/ rings leaked into table-less df: {list(dm_notable.df['FileName'])}"
+        assert dm_notable.scene_cloud_path is None
+        assert not any("services" in str(p).lower() for p in dm_notable.las_index.values())
+
+        # Full project with Services/, CSV metrics, camera_meta.json, and p/ parts
+        svc_proj = test_dir / "svc_proj"
+        for sub in ("t", "b", "p", "photos/t", "photos/b", "photos/p"):
+            (svc_proj / sub).mkdir(parents=True, exist_ok=True)
+        create_mock_tree_las(svc_proj / "t" / "t_0001.las", center_x=100.0, center_y=200.0, z_base=10.0, height=12.0)
+        create_mock_tree_las(svc_proj / "t" / "t_0002.las", center_x=110.0, center_y=200.0, z_base=10.0, height=10.0)
+        create_mock_tree_las(svc_proj / "b" / "b_0001.las", center_x=105.0, center_y=205.0, z_base=10.0, height=2.0)
+        create_mock_tree_las(svc_proj / "p" / "p_0001.las", center_x=120.0, center_y=200.0, z_base=10.0, height=6.0)
+        create_mock_tree_las(svc_proj / "p" / "p_0002.las", center_x=121.0, center_y=200.5, z_base=10.0, height=6.0)
+        _PilImg.fromarray(np.full((16, 16, 3), 140, dtype=np.uint8)).save(svc_proj / "photos" / "t" / "t_0001.jpg")
+        _write_test_service_ring(svc_proj / "Services" / "01_Best_Ring" / "t_0001_best.laz", 100.0, 200.0, 11.3, 0.14, (0, 255, 0))
+        _write_test_service_ring(svc_proj / "Services" / "02_Ring_Plus2cm" / "t_0001_plus2cm.laz", 100.0, 200.0, 11.3, 0.15, (255, 215, 0))
+        _write_test_service_ring(svc_proj / "Services" / "03_Ring_Plus4cm" / "t_0001_plus4cm.laz", 100.0, 200.0, 11.3, 0.16, (255, 50, 50))
+        _write_test_service_ring(svc_proj / "Services" / "01_Best_Ring" / "p_0002_best.laz", 121.0, 200.5, 11.3, 0.10, (0, 255, 0))
+
+        (svc_proj / "camera_meta.json").write_text(
+            json.dumps({"t/t_0001.las": {"photo": "photos/t/t_0001.jpg"}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        pd.DataFrame([
+            {"FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Берёза", "Diam_cm": 28.0, "Height_m": 12.0, "Crown_Area_m2": 5.0, "Slant_Angle_deg": 4.2, "Point_Quantity": 48, "Point_Quantity_Plus2cm": 19, "Point_Quantity_Plus4cm": 7, "Status": "Хорошее", "Lat": 59.9, "Lon": 30.3},
+            {"FileName": "t_0002.las", "LifeForm": "Дерево", "Species": "Сосна", "Diam_cm": 24.0, "Height_m": 10.0, "Crown_Area_m2": 4.0, "Slant_Angle_deg": 1.1, "Point_Quantity": 0, "Point_Quantity_Plus2cm": 0, "Point_Quantity_Plus4cm": 0, "Status": "Хорошее", "Lat": 59.9001, "Lon": 30.3},
+            {"FileName": "b_0001.las", "LifeForm": "Кустарник", "Species": "", "Diam_cm": 0.0, "Height_m": 2.0, "Crown_Area_m2": 1.5, "Slant_Angle_deg": 0.0, "Point_Quantity": 0, "Point_Quantity_Plus2cm": 0, "Point_Quantity_Plus4cm": 0, "Status": "Хорошее", "Lat": 59.9002, "Lon": 30.3},
+            {"FileName": "p_0001.las", "LifeForm": "Часть", "Species": "Ель", "Diam_cm": 20.0, "Height_m": 6.0, "Crown_Area_m2": 2.0, "Slant_Angle_deg": 0.0, "Point_Quantity": 0, "Point_Quantity_Plus2cm": 0, "Point_Quantity_Plus4cm": 0, "Status": "Хорошее", "Lat": 59.9003, "Lon": 30.3},
+            {"FileName": "p_0002.las", "LifeForm": "Часть", "Species": "", "Diam_cm": 0.0, "Height_m": 6.0, "Crown_Area_m2": 2.0, "Slant_Angle_deg": 0.0, "Point_Quantity": 15, "Point_Quantity_Plus2cm": 0, "Point_Quantity_Plus4cm": 0, "Status": "Хорошее", "Lat": 59.9004, "Lon": 30.3},
+        ]).to_csv(svc_proj / "svc_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+
+        dm_svc = ProjectDataManager(svc_proj)
+        assert dm_svc.has_service_rings() is True
+        assert dm_svc.services_dir == svc_proj / "Services"
+        assert dm_svc.scene_cloud_path is None
+        assert set(dm_svc.get_service_rings_for_stem("t_0001").keys()) == {"best", "plus2cm", "plus4cm"}
+        assert not any("services" in str(p).lower() for p in dm_svc.las_index.values())
+
+        # Validator must produce ZERO orphan warnings for Services/
+        val_svc = validate_project(dm_svc)
+        svc_orphans = [it for it in val_svc["issues"] if "services" in it.message.lower() or "best.laz" in it.filename.lower()]
+        assert len(svc_orphans) == 0, f"Unexpected validator warnings for Services/: {svc_orphans}"
+
+        # GUI integration: hidden without Services/, visible with Services/
+        win.load_project(laz_proj)
+        app.processEvents()
+        assert win.point_cloud_view.scroll_services.isHidden() is True
+
+        win.load_project(svc_proj)
+        app.processEvents()
+        pcv_svc = win.point_cloud_view
+        pcv_svc.set_service_rings_prefs(enabled=True, best=True, plus2cm=False, plus4cm=False)
+        win.table_view.selectRow(0)
+        app.processEvents()
+        assert pcv_svc.scroll_services.isHidden() is False
+        assert "service_ring_best" in pcv_svc.plotter.actors
+        assert "service_ring_plus2cm" not in pcv_svc.plotter.actors
+        assert "service_ring_plus4cm" not in pcv_svc.plotter.actors
+        info_txt = pcv_svc.lbl_service_rings_info.text()
+        assert "D≈28.0 см" in info_txt and "48 / 19 / 7" in info_txt, f"Unexpected ring info: {info_txt}"
+
+        # Toggle +2cm and +4cm layers
+        pcv_svc.chk_ring_plus2cm.setChecked(True)
+        pcv_svc.chk_ring_plus4cm.setChecked(True)
+        app.processEvents()
+        assert "service_ring_plus2cm" in pcv_svc.plotter.actors
+        assert "service_ring_plus4cm" in pcv_svc.plotter.actors
+
+        # Focus ring button switches to horizontal slice at ring Z (~1.30 m)
+        pcv_svc._on_focus_service_ring_clicked()
+        app.processEvents()
+        assert pcv_svc.slice_mode == "horizontal"
+        assert abs(pcv_svc.slice_pos - 1.30) < 0.08, f"Expected slice_pos ~1.30, got {pcv_svc.slice_pos}"
+        # Rings must remain intact even while slicing
+        assert "service_ring_best" in pcv_svc.plotter.actors
+
+        # Eraser mode must not remove ring actors; saving & restoring .bak keeps rings
+        pcv_svc._is_erasing = True
+        pcv_svc._update_service_rings_overlay(render=False)
+        pcv_svc._is_erasing = False
+        assert "service_ring_best" in pcv_svc.plotter.actors
+        pcv_svc.active_mask[:10] = False
+        pcv_svc.raw_points = pcv_svc._orig_points[pcv_svc.active_mask]
+        assert pcv_svc.save_cleaned_las(show_dialog=False) is True
+        pcv_svc.restore_from_backup_las(show_dialog=False)
+        app.processEvents()
+        assert "service_ring_best" in pcv_svc.plotter.actors
+
+        # QSettings round-trip persistence for service ring prefs
+        s_ring = QtCore.QSettings(str(test_dir / "svc_ui_state.ini"), QtCore.QSettings.Format.IniFormat)
+        pcv_svc.set_service_rings_prefs(enabled=False, best=True, plus2cm=True, plus4cm=False)
+        win.save_ui_state(s_ring)
+        pcv_svc.set_service_rings_prefs(enabled=True, best=False, plus2cm=False, plus4cm=True)
+        win.restore_ui_state(s_ring)
+        assert pcv_svc.service_rings_enabled is False
+        assert pcv_svc.service_ring_layers == {"best": True, "plus2cm": True, "plus4cm": False}
+
+        # Reclassify t_0001 -> b -> t and verify Services/ rings move cleanly & camera_meta is clean
+        ok_m1, msg_m1 = dm_svc.change_object_class(0, "b")
+        assert ok_m1, f"Move t_0001->b failed: {msg_m1}"
+        new_b_stem = Path(dm_svc.last_renumber_row_names[0]).stem
+        for spec in SERVICE_RING_SPECS:
+            assert (svc_proj / "Services" / spec["subdir"] / f"{new_b_stem}_{spec['suffix']}.laz").is_file()
+            assert not (svc_proj / "Services" / spec["subdir"] / f"t_0001_{spec['suffix']}.laz").exists()
+        cam_txt = (svc_proj / "camera_meta.json").read_text(encoding="utf-8")
+        assert "services" not in cam_txt.lower(), f"camera_meta polluted with Services/: {cam_txt}"
+
+        ok_m2, msg_m2 = dm_svc.change_object_class(0, "t")
+        assert ok_m2, f"Move b->t failed: {msg_m2}"
+        restored_t_stem = Path(dm_svc.last_renumber_row_names[0]).stem
+        for spec in SERVICE_RING_SPECS:
+            assert (svc_proj / "Services" / spec["subdir"] / f"{restored_t_stem}_{spec['suffix']}.laz").is_file()
+
+        # merge_parts() backs up secondary part's Services/ ring and removes it from Services/
+        p_rows_svc = [i for i in range(len(dm_svc.df)) if dm_svc.get_class_of_row(i) == "p"]
+        assert len(p_rows_svc) == 2
+        ok_mp, msg_mp, _fn_mp = dm_svc.merge_parts(p_rows_svc, target_class="t", primary_row=p_rows_svc[0])
+        assert ok_mp, f"merge_parts with Services/ failed: {msg_mp}"
+        assert not (svc_proj / "Services" / "01_Best_Ring" / "p_0002_best.laz").exists()
+        bkp_hits = list(svc_proj.glob(".vision_merged_backup_*/Services/01_Best_Ring/p_0002_best.laz"))
+        assert len(bkp_hits) == 1, f"Expected backed-up secondary service ring, got {bkp_hits}"
+
+        print("[Pass] Section 34 Services/ Best-Circle Folders verified.")
+
+        # ------------------------------------------------------------------
+        # Section 35: Reversible Undo for merge_parts (data + files + GUI)
+        # ------------------------------------------------------------------
+        print("\n--- Section 35: Testing Merge Parts Undo ---")
+        import json
+        undo_proj = test_dir / "merge_undo_proj"
+        for sub in (
+            "t", "b", "p", "photos/t", "photos/p", "photos/mask/p",
+            "Services/01_Best_Ring", "Services/02_Ring_Plus2cm", "Services/03_Ring_Plus4cm",
+        ):
+            (undo_proj / sub).mkdir(parents=True, exist_ok=True)
+
+        def _write_test_las(path_obj: Path, count: int, x0: float, y0: float, z0: float):
+            hdr = laspy.LasHeader(point_format=3, version="1.2")
+            hdr.scales = np.array([0.001, 0.001, 0.001])
+            hdr.offsets = np.array([0.0, 0.0, 0.0])
+            las_o = laspy.LasData(hdr)
+            xs = np.linspace(x0, x0 + 0.5, count)
+            ys = np.linspace(y0, y0 + 0.5, count)
+            zs = np.linspace(z0, z0 + 2.0, count)
+            las_o.x = xs
+            las_o.y = ys
+            las_o.z = zs
+            las_o.write(str(path_obj))
+
+        _write_test_las(undo_proj / "t" / "t_0001.las", 40, 0.0, 0.0, 0.0)
+        _write_test_las(undo_proj / "p" / "p_0001.las", 30, 1.0, 1.0, 0.0)
+        _write_test_las(undo_proj / "p" / "p_0002.las", 50, 1.2, 1.1, 2.0)
+        _write_test_las(undo_proj / "p" / "p_0003.las", 60, 5.0, 5.0, 0.0)
+        _write_test_las(undo_proj / "p" / "p_0004.las", 70, 5.1, 5.2, 1.5)
+
+        for spec in SERVICE_RING_SPECS:
+            _write_test_las(undo_proj / "Services" / spec["subdir"] / f"p_0002_{spec['suffix']}.laz", 10, 1.2, 1.1, 1.3)
+            _write_test_las(undo_proj / "Services" / spec["subdir"] / f"p_0003_{spec['suffix']}.laz", 12, 5.0, 5.0, 1.3)
+
+        (undo_proj / "photos" / "t" / "t_0001.jpg").write_bytes(b"img_t1")
+        (undo_proj / "photos" / "p" / "p_0001.jpg").write_bytes(b"img_p1")
+        (undo_proj / "photos" / "p" / "p_0002.jpg").write_bytes(b"img_p2")
+        (undo_proj / "photos" / "p" / "p_0003.jpg").write_bytes(b"img_p3")
+        (undo_proj / "photos" / "p" / "p_0004.jpg").write_bytes(b"img_p4")
+        (undo_proj / "photos" / "mask" / "p" / "p_0002_mask.png").write_bytes(b"mask_p2")
+        (undo_proj / "photos" / "mask" / "p" / "p_0003_mask.png").write_bytes(b"mask_p3")
+
+        orig_cam_meta = {
+            "photos/p/p_0001.jpg": {"image_name": "p_0001.jpg", "las_file": "p/p_0001.las"},
+            "photos/p/p_0002.jpg": {"image_name": "p_0002.jpg", "las_file": "p/p_0002.las"},
+            "photos/p/p_0003.jpg": {"image_name": "p_0003.jpg", "las_file": "p/p_0003.las"},
+            "photos/p/p_0004.jpg": {"image_name": "p_0004.jpg", "las_file": "p/p_0004.las"},
+        }
+        (undo_proj / "camera_meta.json").write_text(json.dumps(orig_cam_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        undo_rows = [
+            {"FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Сосна", "Diam_cm": 30.0, "Height_m": 10.0, "Crown_Area_m2": 12.0, "Status": "Хорошее", "Habitus": "", "Crown_Defects": "", "Stem_Defects": "", "Comment": "", "X": 0.2, "Y": 0.2, "Lat": 60.01, "Lon": 30.25, "photos": "photos/t/t_0001.jpg"},
+            {"FileName": "p_0001.las", "LifeForm": "Часть", "Species": "Берёза", "Diam_cm": 22.0, "Height_m": 2.0, "Crown_Area_m2": 2.0, "Status": "Хорошее", "Habitus": "", "Crown_Defects": "", "Stem_Defects": "", "Comment": "низ", "X": 1.2, "Y": 1.2, "Lat": 60.011, "Lon": 30.251, "photos": "photos/p/p_0001.jpg"},
+            {"FileName": "p_0002.las", "LifeForm": "Часть", "Species": "", "Diam_cm": 0.0, "Height_m": 2.0, "Crown_Area_m2": 3.0, "Status": "Хорошее", "Habitus": "", "Crown_Defects": "", "Stem_Defects": "", "Comment": "крона", "X": 1.4, "Y": 1.3, "Lat": 60.011, "Lon": 30.251, "photos": "photos/p/p_0002.jpg"},
+            {"FileName": "p_0003.las", "LifeForm": "Часть", "Species": "Клён", "Diam_cm": 18.0, "Height_m": 2.0, "Crown_Area_m2": 2.5, "Status": "Хорошее", "Habitus": "", "Crown_Defects": "", "Stem_Defects": "", "Comment": "A", "X": 5.2, "Y": 5.2, "Lat": 60.012, "Lon": 30.252, "photos": "photos/p/p_0003.jpg"},
+            {"FileName": "p_0004.las", "LifeForm": "Часть", "Species": "", "Diam_cm": 0.0, "Height_m": 2.0, "Crown_Area_m2": 2.5, "Status": "Хорошее", "Habitus": "", "Crown_Defects": "", "Stem_Defects": "", "Comment": "B", "X": 5.3, "Y": 5.4, "Lat": 60.012, "Lon": 30.252, "photos": "photos/p/p_0004.jpg"},
+        ]
+        pd.DataFrame(undo_rows).to_csv(undo_proj / "merge_undo_proj_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        try:
+            import openpyxl as _openpyxl_u
+            if _openpyxl_u is not None:
+                pd.DataFrame(undo_rows).to_excel(undo_proj / "merge_undo_proj_Tree_WGS.xlsx", index=False)
+        except ImportError:
+            pass
+
+        dm_u = ProjectDataManager(undo_proj)
+        assert not dm_u.can_undo_merge()
+        orig_df_snapshot = dm_u.df.drop(columns=["geometry"], errors="ignore").copy()
+
+        # 35.1 Merge p_0001 + p_0002 -> t (with p_0003/p_0004 renumbered), then undo completely
+        ok_u1, msg_u1, res_u1 = dm_u.merge_parts([1, 2], target_class="t", primary_row=1, keep_all_photos=True)
+        assert ok_u1 and res_u1 == "t_0002.las", f"merge #1 failed: {ok_u1}, {msg_u1}, {res_u1}"
+        assert "отменить" in msg_u1.lower()
+        assert dm_u.can_undo_merge()
+        assert len(dm_u.df) == 4
+        assert (undo_proj / "p" / "p_0001.las").is_file()  # was p_0003
+        assert not (undo_proj / "p" / "p_0003.las").exists()
+        assert not (undo_proj / "Services" / "01_Best_Ring" / "p_0002_best.laz").exists()
+        assert (undo_proj / "Services" / "01_Best_Ring" / "p_0001_best.laz").is_file()
+        assert len(list(undo_proj.glob(".vision_merged_backup_*"))) == 1
+
+        ok_undo1, msg_undo1, rest_fns1 = dm_u.undo_last_merge()
+        assert ok_undo1, f"undo #1 failed: {msg_undo1}"
+        assert rest_fns1 == ["p_0001.las", "p_0002.las"]
+        assert not dm_u.can_undo_merge()
+        assert len(dm_u.df) == 5
+        assert list(dm_u.df["FileName"]) == list(orig_df_snapshot["FileName"])
+        assert len(laspy.read(str(undo_proj / "p" / "p_0001.las")).x) == 30
+        assert len(laspy.read(str(undo_proj / "p" / "p_0002.las")).x) == 50
+        assert len(laspy.read(str(undo_proj / "p" / "p_0003.las")).x) == 60
+        assert len(laspy.read(str(undo_proj / "p" / "p_0004.las")).x) == 70
+        for spec in SERVICE_RING_SPECS:
+            assert (undo_proj / "Services" / spec["subdir"] / f"p_0002_{spec['suffix']}.laz").is_file()
+            assert (undo_proj / "Services" / spec["subdir"] / f"p_0003_{spec['suffix']}.laz").is_file()
+        assert (undo_proj / "photos" / "mask" / "p" / "p_0002_mask.png").read_bytes() == b"mask_p2"
+        assert (undo_proj / "photos" / "mask" / "p" / "p_0003_mask.png").read_bytes() == b"mask_p3"
+        cm_rest = json.loads((undo_proj / "camera_meta.json").read_text(encoding="utf-8"))
+        assert cm_rest == orig_cam_meta, f"camera_meta mismatch: {cm_rest}"
+        assert list(undo_proj.glob(".vision_merged_backup_*")) == [], "empty backup dir should be deleted"
+        csv_rest = pd.read_csv(undo_proj / "merge_undo_proj_Tree_WGS.csv", encoding="utf-8-sig")
+        assert list(csv_rest["FileName"]) == ["t_0001.las", "p_0001.las", "p_0002.las", "p_0003.las", "p_0004.las"]
+
+        # 35.2 Merge with keep_all_photos=False -> undo restores discarded photo & mask
+        ok_u2, msg_u2, _ = dm_u.merge_parts([1, 2], target_class="t", primary_row=1, keep_all_photos=False)
+        assert ok_u2, msg_u2
+        # p_0004 was renumbered to p_0002, so discarded img_p2/mask_p2 are only in backup
+        assert (undo_proj / "photos" / "p" / "p_0002.jpg").read_bytes() == b"img_p4"
+        assert not (undo_proj / "photos" / "mask" / "p" / "p_0002_mask.png").exists()
+        ok_undo2, msg_undo2, _ = dm_u.undo_last_merge()
+        assert ok_undo2, msg_undo2
+        assert (undo_proj / "photos" / "p" / "p_0002.jpg").read_bytes() == b"img_p2"
+        assert (undo_proj / "photos" / "p" / "p_0004.jpg").read_bytes() == b"img_p4"
+        assert (undo_proj / "photos" / "mask" / "p" / "p_0002_mask.png").read_bytes() == b"mask_p2"
+
+        # 35.3 Merge with target_class='p' (primary stays in p/)
+        ok_u3, msg_u3, res_u3 = dm_u.merge_parts([1, 2], target_class="p", primary_row=1, keep_all_photos=True)
+        assert ok_u3 and res_u3 == "p_0001.las", f"{ok_u3}, {msg_u3}, {res_u3}"
+        assert len(laspy.read(str(undo_proj / "p" / "p_0001.las")).x) == 80
+        ok_undo3, msg_undo3, _ = dm_u.undo_last_merge()
+        assert ok_undo3, msg_undo3
+        assert len(laspy.read(str(undo_proj / "p" / "p_0001.las")).x) == 30
+        assert len(laspy.read(str(undo_proj / "p" / "p_0002.las")).x) == 50
+
+        # 35.4 Multi-step LIFO undo (merge #1, merge #2 -> undo #2 -> undo #1)
+        ok_m_a, msg_m_a, _ = dm_u.merge_parts([1, 2], target_class="t", primary_row=1)
+        assert ok_m_a, msg_m_a
+        p_after_a = [i for i in range(len(dm_u.df)) if dm_u.get_class_of_row(i) == "p"]
+        assert len(p_after_a) == 2
+        ok_m_b, msg_m_b, _ = dm_u.merge_parts(p_after_a, target_class="t", primary_row=p_after_a[0])
+        assert ok_m_b, msg_m_b
+        assert dm_u.peek_merge_undo_info()["stack_depth"] == 2
+        assert len(dm_u.df) == 3
+
+        ok_ub, msg_ub, _ = dm_u.undo_last_merge()
+        assert ok_ub, msg_ub
+        assert dm_u.peek_merge_undo_info()["stack_depth"] == 1
+        assert len(dm_u.df) == 4
+        assert len(laspy.read(str(undo_proj / "p" / "p_0001.las")).x) == 60
+        assert len(laspy.read(str(undo_proj / "p" / "p_0002.las")).x) == 70
+
+        ok_ua, msg_ua, _ = dm_u.undo_last_merge()
+        assert ok_ua, msg_ua
+        assert not dm_u.can_undo_merge()
+        assert len(dm_u.df) == 5
+        assert len(laspy.read(str(undo_proj / "p" / "p_0001.las")).x) == 30
+        assert len(laspy.read(str(undo_proj / "p" / "p_0004.las")).x) == 70
+
+        # 35.5 External renumber/change_class invalidates merge_undo_stack
+        ok_mi, msg_mi, _ = dm_u.merge_parts([1, 2], target_class="t", primary_row=1)
+        assert ok_mi and dm_u.can_undo_merge(), msg_mi
+        ok_ext_ren, msg_ext_ren = dm_u.renumber_all_objects()
+        assert ok_ext_ren, msg_ext_ren
+        assert not dm_u.can_undo_merge(), "External renumber must clear merge_undo_stack"
+        for bdir in undo_proj.glob(".vision_merged_backup_*"):
+            shutil.rmtree(bdir, ignore_errors=True)
+
+        # 35.6 GUI integration & Ctrl+Z priority (eraser undo before merge undo)
+        win.load_project(undo_proj)
+        app.processEvents()
+        assert not win.btn_undo_merge_parts.isVisibleTo(win)
+        assert not win.act_undo_merge_parts.isEnabled()
+
+        p_gui_rows = [i for i in range(len(win.project_manager.df)) if win.project_manager.get_class_of_row(i) == "p"]
+        assert len(p_gui_rows) == 2
+        ok_mg, msg_mg, _ = win.project_manager.merge_parts(p_gui_rows, target_class="t", primary_row=p_gui_rows[0])
+        assert ok_mg, msg_mg
+        win.table_model.reload_dataframe(win.project_manager.df)
+        win._update_merge_parts_button_visibility()
+        app.processEvents()
+        assert win.btn_undo_merge_parts_action.isVisible()
+        assert win.act_undo_merge_parts.isEnabled()
+        assert "t_0003.las" in win.btn_undo_merge_parts.toolTip()
+
+        # Simulate active eraser undo stack on real loaded cloud: Ctrl+Z must undo eraser first and leave merge intact
+        pcv_u = win.point_cloud_view
+        assert pcv_u.active_mask is not None and len(pcv_u.active_mask) > 0
+        orig_mask_backup = pcv_u.active_mask.copy()
+        orig_undo_backup = list(pcv_u.eraser_undo_stack)
+        orig_redo_backup = list(pcv_u.eraser_redo_stack)
+        try:
+            pcv_u.active_mask[0] = False
+            pcv_u.eraser_undo_stack = [np.array([0], dtype=np.int64)]
+            pcv_u.eraser_redo_stack = []
+            win._action_global_undo()
+            assert bool(pcv_u.active_mask[0]) is True, "Ctrl+Z should undo eraser stroke first"
+            assert win.project_manager.can_undo_merge(), "Merge undo stack must stay intact when eraser undo ran"
+        finally:
+            pcv_u.active_mask = orig_mask_backup
+            pcv_u.eraser_undo_stack = orig_undo_backup
+            pcv_u.eraser_redo_stack = orig_redo_backup
+
+        # Now eraser stack is empty -> action_undo_merge_parts rolls back cleanly
+        assert win.action_undo_merge_parts(confirm=False) is True
+        app.processEvents()
+        assert not win.project_manager.can_undo_merge()
+        assert not win.act_undo_merge_parts.isEnabled()
+        assert not win.btn_undo_merge_parts_action.isVisible()
+        assert win.table_model.rowCount() == 4
+
+        print("[Pass] Section 35 Merge Parts Undo verified.")
 
         if win.table_model:
             win.table_model.is_dirty = False

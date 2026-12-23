@@ -1,5 +1,7 @@
 import os
 import re
+import copy
+import json
 import time
 import uuid
 import shutil
@@ -63,6 +65,10 @@ COLUMN_HEADERS_RU = {
     'Diam_cm': 'Диаметр (см)',
     'Height_m': 'Высота (м)',
     'Crown_Area_m2': 'Крона (м²)',
+    'Slant_Angle_deg': 'Угол наклона (°)',
+    'Point_Quantity': 'Точек (лучш.)',
+    'Point_Quantity_Plus2cm': 'Точек (+2 см)',
+    'Point_Quantity_Plus4cm': 'Точек (+4 см)',
     'Status': 'Состояние',
     'Habitus': 'Габитус',
     'Crown_Defects': 'Дефекты кроны',
@@ -74,6 +80,37 @@ COLUMN_HEADERS_RU = {
     'Lon': 'Долгота',
     'photos': 'Фотографии'
 }
+
+SERVICE_DIR_NAME = "Services"
+SERVICE_RING_SPECS: Tuple[Dict[str, Any], ...] = (
+    {
+        "key": "best",
+        "subdir": "01_Best_Ring",
+        "suffix": "best",
+        "label": "Лучшая",
+        "color_rgb": (0, 255, 0),
+        "col_name": "Point_Quantity",
+    },
+    {
+        "key": "plus2cm",
+        "subdir": "02_Ring_Plus2cm",
+        "suffix": "plus2cm",
+        "label": "+2 см",
+        "color_rgb": (255, 215, 0),
+        "col_name": "Point_Quantity_Plus2cm",
+    },
+    {
+        "key": "plus4cm",
+        "subdir": "03_Ring_Plus4cm",
+        "suffix": "plus4cm",
+        "label": "+4 см",
+        "color_rgb": (255, 50, 50),
+        "col_name": "Point_Quantity_Plus4cm",
+    },
+)
+_SERVICE_RING_BY_KEY: Dict[str, Dict[str, Any]] = {s["key"]: s for s in SERVICE_RING_SPECS}
+_SERVICE_RING_BY_SUBDIR: Dict[str, Dict[str, Any]] = {s["subdir"].lower(): s for s in SERVICE_RING_SPECS}
+_SERVICE_RING_SUFFIX_RE = re.compile(r"^(.+?)_(best|plus2cm|plus4cm)$", re.IGNORECASE)
 
 CLASS_CONFIG = {
     't': {'name': 'Дерево', 'folder': 't', 'prefix': 't', 'label': '🌳 Дерево (папка t/)'},
@@ -590,18 +627,24 @@ class ProjectDataManager:
         self.xlsx_path: Optional[Path] = None
         self.gpkg_path: Optional[Path] = None
         self.photos_dir: Optional[Path] = None
+        self.services_dir: Optional[Path] = None
         self.crs = None
 
         self.df: pd.DataFrame = pd.DataFrame()
         self.las_index: Dict[str, Path] = {}          # stem / filename -> Path to .las
         self.photo_index: Dict[str, List[Path]] = {}   # stem / filename -> List of photo Paths
         self.mask_index: Dict[str, Path] = {}          # stem / filename -> Path to _mask.png
+        self.service_rings_index: Dict[str, Dict[str, Path]] = {}  # base_stem_lower -> {ring_key: Path}
         self.scene_cloud_path: Optional[Path] = None   # Полное исходное облако сцены в корне проекта
         self._root_cloud_candidates: List[Path] = []
         self.camera_meta: Dict[str, Any] = {}          # photo_path -> camera intrinsics, T, yaw
         self.camera_meta_path: Optional[Path] = None   # Path to camera_meta.json
         self._mask_cache: OrderedDict[str, Tuple[QtGui.QPixmap, int]] = OrderedDict()
         self._mask_cache_bytes: int = 0
+        self.merge_undo_stack: List[Dict[str, Any]] = []
+        self.last_renumber_moves: List[Tuple[Path, Path]] = []
+        self.last_renumber_orphans: List[Tuple[Path, Path]] = []
+        self.last_renumber_orphan_dir: Optional[Path] = None
 
         self._scan_and_load()
 
@@ -610,10 +653,12 @@ class ProjectDataManager:
         self.las_index.clear()
         self.photo_index.clear()
         self.mask_index.clear()
+        self.service_rings_index.clear()
         self._mask_cache.clear()
         self._mask_cache_bytes = 0
         self._root_cloud_candidates = []
         self.scene_cloud_path = None
+        self.services_dir = None
 
         # Поиск папки photos
         candidate_photos = self.project_dir / "photos"
@@ -622,17 +667,26 @@ class ProjectDataManager:
         else:
             self.photos_dir = None
 
-        # Индексация всех .las / .laz файлов
+        # Поиск папки Services (окружности ствола из Auto_Pipeline_Lite)
+        try:
+            for child in self.project_dir.iterdir():
+                if child.is_dir() and child.name.lower() == SERVICE_DIR_NAME.lower():
+                    self.services_dir = child
+                    break
+        except OSError:
+            self.services_dir = None
+
+        # Индексация всех .las / .laz файлов (исключая photos и Services)
         for root, dirs, files in os.walk(self.project_dir):
             root_path = Path(root)
             rel_parts = [p.lower() for p in root_path.relative_to(self.project_dir).parts]
             dirs[:] = [
                 d for d in dirs
-                if d.lower() not in ('photos', '__macosx')
+                if d.lower() not in ('photos', 'services', '__macosx')
                 and not d.lower().startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
             ]
             if any(
-                p in ('photos', '__macosx') or p.startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                p in ('photos', 'services', '__macosx') or p.startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
                 for p in rel_parts
             ):
                 continue
@@ -646,6 +700,30 @@ class ProjectDataManager:
                         self._root_cloud_candidates.append(fp)
                     self.las_index[f] = fp
                     self.las_index[fp.stem] = fp
+
+        # Индексация окружностей ствола в папке Services/ (01_Best_Ring, 02_Ring_Plus2cm, 03_Ring_Plus4cm)
+        if self.services_dir is not None and self.services_dir.is_dir():
+            for root, dirs, files in os.walk(self.services_dir):
+                root_path = Path(root)
+                dirs[:] = [
+                    d for d in dirs
+                    if d.lower() != '__macosx'
+                    and not d.lower().startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                ]
+                parent_spec = _SERVICE_RING_BY_SUBDIR.get(root_path.name.lower())
+                for f in sorted(files):
+                    if f.startswith('.') or not f.lower().endswith(('.laz', '.las')):
+                        continue
+                    fp = root_path / f
+                    m_suf = _SERVICE_RING_SUFFIX_RE.match(fp.stem)
+                    if m_suf:
+                        base_key = m_suf.group(1).strip().lower()
+                        ring_key = m_suf.group(2).strip().lower()
+                        self.service_rings_index.setdefault(base_key, {})[ring_key] = fp
+                    elif parent_spec is not None:
+                        base_key = fp.stem.strip().lower()
+                        ring_key = parent_spec["key"]
+                        self.service_rings_index.setdefault(base_key, {}).setdefault(ring_key, fp)
 
         # Индексация фотографий и масок
         search_photo_dirs = [self.photos_dir] if self.photos_dir else [self.project_dir]
@@ -1311,6 +1389,34 @@ class ProjectDataManager:
             return self.las_index[stem]
         return None
 
+    def has_service_rings(self) -> bool:
+        """Возвращает True, если в папке проекта обнаружены окружности ствола в Services/."""
+        return bool(self.service_rings_index)
+
+    def get_service_rings_for_stem(self, stem: str) -> Dict[str, Path]:
+        """Возвращает словарь существующих файлов окружностей {key: Path} для указанного имени файла без расширения."""
+        key = str(stem or "").strip().lower()
+        if not key:
+            return {}
+        found = self.service_rings_index.get(key)
+        if not found:
+            return {}
+        return {rk: p for rk, p in found.items() if p.is_file()}
+
+    def get_service_rings_for_row(self, row_dict: Dict[str, Any]) -> Dict[str, Path]:
+        """Возвращает словарь файлов окружностей Services/ для строки таблицы."""
+        if not row_dict:
+            return {}
+        fn = str(row_dict.get('FileName', '') or '').strip()
+        if fn:
+            res = self.get_service_rings_for_stem(Path(fn).stem)
+            if res:
+                return res
+        las_p = self.get_las_path_for_row(row_dict)
+        if las_p is not None:
+            return self.get_service_rings_for_stem(las_p.stem)
+        return {}
+
     def get_photos_for_row(self, row_dict: Dict[str, Any]) -> List[Path]:
         fn = str(row_dict.get('FileName', '')).strip()
         stem = Path(fn).stem
@@ -1413,12 +1519,21 @@ class ProjectDataManager:
         # Выполняем упорядочивание и перенумерацию с учетом нового класса (LifeForm обновится после успешного переноса)
         return self.renumber_all_objects(target_class_override={row_idx: target_class})
 
-    def renumber_all_objects(self, target_class_override: Optional[Dict[int, str]] = None, df: Optional[pd.DataFrame] = None) -> Tuple[bool, str]:
+    def renumber_all_objects(
+        self,
+        target_class_override: Optional[Dict[int, str]] = None,
+        df: Optional[pd.DataFrame] = None,
+        _internal_from_merge: bool = False,
+    ) -> Tuple[bool, str]:
         """
         Упорядочивает и перенумеровывает все объекты проекта без пропусков (t_0001.., b_0001..).
         Перемещает и переименовывает соответствующие .las/.laz файлы и фотографии на диске.
         Обновляет DataFrame и немедленно сохраняет .csv, .xlsx, .gpkg с созданием .bak бэкапов.
         """
+        self.last_renumber_moves = []
+        self.last_renumber_orphans = []
+        self.last_renumber_orphan_dir = None
+
         if df is not None:
             self.sync_from_dataframe(df)
 
@@ -1487,6 +1602,22 @@ class ProjectDataManager:
                     new_las_bak = new_las_path.with_suffix(new_las_path.suffix + '.bak')
                     if old_las_bak.resolve() != new_las_bak.resolve():
                         file_moves.append((old_las_bak, new_las_bak))
+
+            # 4.1.1 Окружности ствола из папки Services/
+            old_stem_for_rings = (
+                old_las.stem if old_las else Path(str(row_dict.get('FileName', '') or '').strip()).stem
+            )
+            old_rings = self.get_service_rings_for_stem(old_stem_for_rings)
+            for ring_key, old_ring_p in old_rings.items():
+                spec = _SERVICE_RING_BY_KEY.get(ring_key)
+                suffix = spec["suffix"] if spec else ring_key
+                if old_ring_p.stem.lower().endswith(f"_{suffix}"):
+                    new_ring_name = f"{new_stem}_{suffix}{old_ring_p.suffix}"
+                else:
+                    new_ring_name = f"{new_stem}{old_ring_p.suffix}"
+                new_ring_path = old_ring_p.parent / new_ring_name
+                if old_ring_p.resolve() != new_ring_path.resolve():
+                    file_moves.append((old_ring_p, new_ring_path))
 
             # 4.2 Фотографии
             old_photos = self.get_photos_for_row(row_dict)
@@ -1616,6 +1747,10 @@ class ProjectDataManager:
                     shutil.move(str(tmp_file), str(dst))
                     moved_to_dst.append((dst, src))
 
+                self.last_renumber_moves = list(file_moves)
+                self.last_renumber_orphans = list(moved_orphans)
+                self.last_renumber_orphan_dir = orphan_dir if moved_orphans else None
+
             except Exception as e:
                 # Аварийный откат в две фазы для исключения коллизий имен
                 rollback_failed = False
@@ -1692,6 +1827,8 @@ class ProjectDataManager:
                         dst_rel = dst.as_posix()
 
                     if src_suffix in ('.las', '.laz'):
+                        if 'services' in _rel_parts_lower(src) or 'services' in _rel_parts_lower(dst):
+                            continue
                         las_rel_map[src_rel] = dst_rel
                         las_rel_map[src.name] = dst.name
                     elif src_suffix in ('.jpg', '.jpeg', '.png'):
@@ -1789,6 +1926,9 @@ class ProjectDataManager:
         ok, msg = self.save_changes(self.df)
         if not ok:
             return False, f"Файлы перемещены, но ошибка при сохранении таблиц: {msg}"
+
+        if not _internal_from_merge:
+            self.merge_undo_stack.clear()
 
         return True, f"Успешно перенумеровано {len(self.df)} объектов. {msg}"
 
@@ -1936,7 +2076,15 @@ class ProjectDataManager:
         moved_to_backup: List[Tuple[Path, Path]] = []  # (src_orig, dst_in_backup)
         primary_backup_copy: Optional[Path] = None
         primary_replaced = False
-        orig_df = self.df.copy()
+        orig_df = self.df.copy(deep=True)
+        orig_camera_meta = copy.deepcopy(self.camera_meta)
+        orig_camera_meta_path = self.camera_meta_path
+        orig_had_camera_meta_file = bool(self.camera_meta_path and self.camera_meta_path.is_file())
+        source_filenames = [
+            str(self.df.iloc[r].get('FileName', '') or f"строка {r + 1}").strip()
+            for r in ordered_rows
+        ]
+        primary_filename = source_filenames[0]
 
         def _move_to_backup(src_p: Path):
             if not src_p.exists():
@@ -1997,6 +2145,26 @@ class ProjectDataManager:
 
             for disc_p in secondary_discard_files:
                 _move_to_backup(disc_p)
+
+            seen_sec_ring_keys = set()
+            for r in secondary_rows:
+                r_dict = self.df.iloc[r].to_dict()
+                stems = []
+                sec_las_p = las_by_row.get(r)
+                if sec_las_p is not None:
+                    stems.append(sec_las_p.stem)
+                fn_stem = Path(str(r_dict.get('FileName', '') or '').strip()).stem
+                if fn_stem and fn_stem not in stems:
+                    stems.append(fn_stem)
+                for st in stems:
+                    for ring_p in self.get_service_rings_for_stem(st).values():
+                        try:
+                            rk = str(ring_p.resolve()).lower()
+                        except OSError:
+                            rk = str(ring_p).lower()
+                        if rk not in seen_sec_ring_keys:
+                            seen_sec_ring_keys.add(rk)
+                            _move_to_backup(ring_p)
 
             # Объединение атрибутов в основной строке
             prim_label = self.df.index[primary_row]
@@ -2082,7 +2250,10 @@ class ProjectDataManager:
             self._rebuild_indexes()
             self.recalculate_row_geometry_from_las(new_primary_idx, only_missing=False)
 
-            ok_ren, msg_ren = self.renumber_all_objects(target_class_override={new_primary_idx: target_class})
+            ok_ren, msg_ren = self.renumber_all_objects(
+                target_class_override={new_primary_idx: target_class},
+                _internal_from_merge=True,
+            )
             if not ok_ren:
                 _rollback_backup()
                 return False, msg_ren, None
@@ -2091,10 +2262,30 @@ class ProjectDataManager:
                 getattr(self, "last_renumber_row_names", {}).get(new_primary_idx)
                 or primary_las.name
             )
+            self.merge_undo_stack.append({
+                "uid": uid,
+                "result_filename": result_filename,
+                "source_filenames": list(source_filenames),
+                "primary_filename": primary_filename,
+                "target_class": target_class,
+                "backup_dir": backup_dir,
+                "primary_las_orig": primary_las,
+                "primary_backup_copy": primary_backup_copy,
+                "moved_to_backup": list(moved_to_backup),
+                "renumber_moves": list(self.last_renumber_moves),
+                "renumber_orphans": list(self.last_renumber_orphans),
+                "renumber_orphan_dir": self.last_renumber_orphan_dir,
+                "orig_df": orig_df,
+                "post_merge_df": self.df.copy(deep=True),
+                "orig_camera_meta": orig_camera_meta,
+                "orig_camera_meta_path": orig_camera_meta_path,
+                "orig_had_camera_meta_file": orig_had_camera_meta_file,
+            })
             return (
                 True,
                 f"Объединено частей: {len(unique_rows)} ({total_pts:,} тчк) → {result_filename}. "
-                f"Исходные файлы сохранены в {backup_dir.name}.",
+                f"Исходные файлы сохранены в {backup_dir.name}. "
+                f"Можно отменить через Ctrl+Z или «Отменить объединение».",
                 result_filename,
             )
         except Exception as e:
@@ -2105,6 +2296,284 @@ class ProjectDataManager:
                 tmp_merged.unlink(missing_ok=True)
             except OSError:
                 pass
+
+    def can_undo_merge(self) -> bool:
+        """Возвращает True, если в стеке есть объединение частей для отмены."""
+        return bool(self.merge_undo_stack)
+
+    def peek_merge_undo_info(self) -> Optional[Dict[str, Any]]:
+        """Возвращает краткие сведения о последнем объединении частей (без извлечения из стека)."""
+        if not self.merge_undo_stack:
+            return None
+        rec = self.merge_undo_stack[-1]
+        return {
+            "result_filename": rec["result_filename"],
+            "source_filenames": list(rec["source_filenames"]),
+            "primary_filename": rec["primary_filename"],
+            "target_class": rec["target_class"],
+            "backup_dir": rec["backup_dir"],
+            "stack_depth": len(self.merge_undo_stack),
+        }
+
+    def has_df_changed_since_last_merge(self, current_df: Optional[pd.DataFrame] = None) -> bool:
+        """Проверяет, изменялись ли табличные данные после последнего объединения частей."""
+        if not self.merge_undo_stack:
+            return False
+        post_df = self.merge_undo_stack[-1].get("post_merge_df")
+        cur_df = self.df if current_df is None else current_df
+        if post_df is None or cur_df is None:
+            return False
+        p_cmp = post_df.drop(columns=['geometry'], errors='ignore').reset_index(drop=True)
+        c_cmp = cur_df.drop(columns=['geometry'], errors='ignore').reset_index(drop=True)
+        if list(p_cmp.columns) != list(c_cmp.columns) or len(p_cmp) != len(c_cmp):
+            return True
+
+        def _norm_col(s: pd.Series) -> List[str]:
+            out: List[str] = []
+            for v in s.tolist():
+                if v is None:
+                    out.append("")
+                    continue
+                try:
+                    if pd.isna(v):
+                        out.append("")
+                        continue
+                except (TypeError, ValueError):
+                    pass
+                out.append(str(v).strip())
+            return out
+
+        for col in p_cmp.columns:
+            if _norm_col(p_cmp[col]) != _norm_col(c_cmp[col]):
+                return True
+        return False
+
+    def undo_last_merge(self) -> Tuple[bool, str, List[str]]:
+        """
+        Полностью откатывает последнее объединение частей:
+        1) возвращает файлы после перенумерации в две фазы;
+        2) восстанавливает исходные .las/.laz, фото, маски и Services/ из .vision_merged_backup_*;
+        3) восстанавливает camera_meta.json и таблицы CSV / Excel / GeoPackage;
+        4) удаляет опустевшую резервную папку.
+        Возвращает (ok, message, restored_source_filenames).
+        """
+        if not self.merge_undo_stack:
+            return False, "Нет объединений частей для отмены.", []
+
+        rec = self.merge_undo_stack[-1]
+        backup_dir: Path = rec["backup_dir"]
+        primary_las_orig: Path = rec["primary_las_orig"]
+        primary_backup_copy: Path = rec["primary_backup_copy"]
+        moved_to_backup: List[Tuple[Path, Path]] = rec["moved_to_backup"]
+        renumber_moves: List[Tuple[Path, Path]] = rec["renumber_moves"]
+        renumber_orphans: List[Tuple[Path, Path]] = rec["renumber_orphans"]
+        renumber_orphan_dir: Optional[Path] = rec["renumber_orphan_dir"]
+        source_filenames: List[str] = list(rec["source_filenames"])
+
+        # Предварительная проверка наличия резервной копии и файлов на диске
+        if not backup_dir.is_dir() or not primary_backup_copy.is_file():
+            return (
+                False,
+                f"Не найдена резервная копия объединения ({backup_dir.name}). Откат невозможен.",
+                [],
+            )
+        missing_backup = [str(b_dst.name) for _orig_s, b_dst in moved_to_backup if not b_dst.exists()]
+        if missing_backup:
+            return (
+                False,
+                f"В резервной копии {backup_dir.name} отсутствуют файлы: {', '.join(missing_backup[:5])}.",
+                [],
+            )
+        missing_ren = [str(dst.name) for _src, dst in renumber_moves if not dst.exists()]
+        if missing_ren:
+            return (
+                False,
+                f"Не найдены перемещённые после объединения файлы: {', '.join(missing_ren[:5])}.",
+                [],
+            )
+
+        target_csv_chk = self.csv_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.csv")
+        target_xlsx_chk = (
+            self.xlsx_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.xlsx")
+            if openpyxl is not None
+            else None
+        )
+        target_gpkg_chk = (
+            self.gpkg_path or (self.project_dir / f"{self.project_dir.name}_Tree_WGS.gpkg")
+            if gpd is not None
+            else None
+        )
+        chk_paths: List[Optional[Path]] = [
+            target_csv_chk,
+            target_xlsx_chk,
+            target_gpkg_chk,
+            rec["orig_camera_meta_path"] if rec["orig_had_camera_meta_file"] else None,
+        ]
+        chk_paths.extend(dst for _src, dst in renumber_moves)
+        if primary_las_orig.exists():
+            chk_paths.append(primary_las_orig)
+        lock_err = self._check_paths_writable(chk_paths)
+        if lock_err:
+            return False, lock_err, []
+
+        undo_uid = uuid.uuid4().hex[:8]
+        temp_dir = self.project_dir / f"_tmp_undo_merge_{undo_uid}"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+
+        # Фаза A: откат перенумерации в две фазы (без коллизий циклических переименований)
+        staged_a: List[Tuple[Path, Path, Path]] = []  # (tmp_file, orig_src, cur_dst)
+        restored_a: List[Tuple[Path, Path]] = []      # (orig_src, cur_dst)
+        restored_orphans: List[Tuple[Path, Path]] = []  # (orig_dst, orphan_bak)
+
+        def _rollback_phase_a():
+            rb_stage: List[Tuple[Path, Path]] = []
+            for idx, (orig_src, cur_dst) in enumerate(restored_a):
+                if orig_src.exists():
+                    try:
+                        rb_tmp = temp_dir / f"rba_{idx}_{orig_src.name}"
+                        shutil.move(str(orig_src), str(rb_tmp))
+                        rb_stage.append((rb_tmp, cur_dst))
+                    except Exception:
+                        pass
+            for tmp_f, _orig_src, cur_dst in staged_a:
+                if tmp_f.exists():
+                    rb_stage.append((tmp_f, cur_dst))
+            for tmp_f, cur_dst in rb_stage:
+                if tmp_f.exists():
+                    try:
+                        cur_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(tmp_f), str(cur_dst))
+                    except Exception:
+                        pass
+            for orig_dst, orphan_bak in reversed(restored_orphans):
+                if orig_dst.exists() and not orphan_bak.exists():
+                    try:
+                        orphan_bak.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(orig_dst), str(orphan_bak))
+                    except Exception:
+                        pass
+
+        try:
+            for idx, (orig_src, cur_dst) in enumerate(renumber_moves):
+                tmp_file = temp_dir / f"stage_{idx}_{cur_dst.name}"
+                shutil.move(str(cur_dst), str(tmp_file))
+                staged_a.append((tmp_file, orig_src, cur_dst))
+
+            for tmp_file, orig_src, cur_dst in staged_a:
+                orig_src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(tmp_file), str(orig_src))
+                restored_a.append((orig_src, cur_dst))
+
+            for orphan_bak, orig_dst in reversed(renumber_orphans):
+                if orphan_bak.exists():
+                    orig_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(orphan_bak), str(orig_dst))
+                    restored_orphans.append((orig_dst, orphan_bak))
+            if renumber_orphan_dir is not None and renumber_orphan_dir.exists():
+                try:
+                    if not any(p.is_file() for p in renumber_orphan_dir.rglob("*")):
+                        shutil.rmtree(str(renumber_orphan_dir), ignore_errors=True)
+                except Exception:
+                    pass
+        except Exception as e:
+            _rollback_phase_a()
+            try:
+                if temp_dir.exists() and not any(temp_dir.rglob("*")):
+                    shutil.rmtree(str(temp_dir), ignore_errors=True)
+            except Exception:
+                pass
+            return False, f"Ошибка отката файлов перенумерации: {e}", []
+
+        # Фаза B: восстановление исходных файлов из .vision_merged_backup_*
+        merged_discard_path: Optional[Path] = None
+        primary_restored_from_b = False
+        restored_b: List[Tuple[Path, Path]] = []  # (orig_src, b_dst)
+
+        try:
+            if primary_las_orig.exists():
+                merged_discard_path = temp_dir / f"merged_discard_{primary_las_orig.name}"
+                shutil.move(str(primary_las_orig), str(merged_discard_path))
+
+            primary_las_orig.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(primary_backup_copy), str(primary_las_orig))
+            primary_restored_from_b = True
+
+            for orig_src, b_dst in reversed(moved_to_backup):
+                if b_dst.exists():
+                    orig_src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(b_dst), str(orig_src))
+                    restored_b.append((orig_src, b_dst))
+        except Exception as e:
+            # Откат Фазы B и повторное применение Фазы A вперёд
+            for orig_src, b_dst in reversed(restored_b):
+                if orig_src.exists():
+                    try:
+                        b_dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(orig_src), str(b_dst))
+                    except Exception:
+                        pass
+            if primary_restored_from_b and primary_las_orig.exists():
+                try:
+                    primary_backup_copy.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(primary_las_orig), str(primary_backup_copy))
+                except Exception:
+                    pass
+            if merged_discard_path is not None and merged_discard_path.exists():
+                try:
+                    primary_las_orig.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(merged_discard_path), str(primary_las_orig))
+                except Exception:
+                    pass
+            staged_a = []
+            _rollback_phase_a()
+            return False, f"Ошибка восстановления исходных файлов из резервной копии: {e}", []
+
+        # Успешно восстановили все файлы — удаляем временную папку и опустевший backup_dir
+        try:
+            if temp_dir.exists():
+                shutil.rmtree(str(temp_dir), ignore_errors=True)
+        except Exception:
+            pass
+        try:
+            if backup_dir.exists() and not any(p.is_file() for p in backup_dir.rglob("*")):
+                shutil.rmtree(str(backup_dir), ignore_errors=True)
+        except Exception:
+            pass
+
+        # Фаза C: восстановление camera_meta и camera_meta.json
+        self.camera_meta = copy.deepcopy(rec["orig_camera_meta"])
+        orig_cm_path: Optional[Path] = rec["orig_camera_meta_path"]
+        if rec["orig_had_camera_meta_file"] and orig_cm_path is not None:
+            try:
+                orig_cm_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_meta = orig_cm_path.with_name(f".{orig_cm_path.stem}.tmp_{uuid.uuid4().hex[:8]}.json")
+                with open(tmp_meta, 'w', encoding='utf-8') as f:
+                    json.dump(self.camera_meta, f, indent=2, ensure_ascii=False)
+                self._atomic_replace_with_backup(tmp_meta, orig_cm_path, '.json.bak')
+                self.camera_meta_path = orig_cm_path
+            except Exception as ex_cm:
+                print(f"Предупреждение: не удалось восстановить camera_meta.json: {ex_cm}")
+        else:
+            self.camera_meta_path = orig_cm_path
+
+        # Фаза D: восстановление таблицы, индексов и сохранение CSV / XLSX / GPKG
+        self.df = rec["orig_df"].copy(deep=True)
+        self._rebuild_indexes()
+        ok_save, msg_save = self.save_changes(self.df)
+        self.merge_undo_stack.pop()
+
+        if not ok_save:
+            return (
+                False,
+                f"Файлы восстановлены, но ошибка при сохранении таблиц: {msg_save}",
+                source_filenames,
+            )
+
+        return (
+            True,
+            f"Объединение {rec['result_filename']} отменено: восстановлены {', '.join(source_filenames)}. {msg_save}",
+            source_filenames,
+        )
 
     def _check_paths_writable(self, paths: List[Optional[Path]]) -> Optional[str]:
         """Проверяет доступность существующих файлов для записи до изменения данных на диске."""
