@@ -12,6 +12,8 @@ import math
 import os
 import shutil
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -91,13 +93,18 @@ def build_scene_index(
     if progress_cb:
         progress_cb(1)
 
-    cell_size_f = max(0.5, float(cell_size))
+    cell_size_val = float(cell_size)
+    if not math.isfinite(cell_size_val) or cell_size_val <= 0.0:
+        cell_size_val = DEFAULT_CELL_SIZE_M
+    cell_size_f = max(0.5, cell_size_val)
     chunks: List[np.ndarray] = []
     rgb_chunks: List[np.ndarray] = []
     inten_chunks: List[np.ndarray] = []
     has_rgb = False
     has_intensity = False
     rgb_is_16bit = False
+    origin_initialized = False
+    ox = oy = oz = 0.0
 
     with laspy.open(str(scene_path)) as reader:
         header = reader.header
@@ -108,9 +115,19 @@ def build_scene_index(
         has_rgb = {"red", "green", "blue"}.issubset(dim_names)
         has_intensity = "intensity" in dim_names
 
-        ox = float(mins[0]) if np.isfinite(mins[0]) else 0.0
-        oy = float(mins[1]) if np.isfinite(mins[1]) else 0.0
-        oz = float(mins[2]) if np.isfinite(mins[2]) else 0.0
+        header_bounds_valid = bool(
+            len(mins) >= 3
+            and len(maxs) >= 3
+            and np.all(np.isfinite(mins[:3]))
+            and np.all(np.isfinite(maxs[:3]))
+            and (maxs[0] >= mins[0])
+            and (maxs[1] >= mins[1])
+            and (maxs[2] >= mins[2])
+            and not (np.all(mins[:3] == 0.0) and np.all(maxs[:3] == 0.0))
+        )
+        if header_bounds_valid:
+            ox, oy, oz = float(mins[0]), float(mins[1]), float(mins[2])
+            origin_initialized = True
 
         stride = max(1, math.ceil(total_points / max(1, int(max_indexed_points)))) if total_points > 0 else 1
 
@@ -124,15 +141,34 @@ def build_scene_index(
             if n_ch == 0:
                 continue
 
-            xs = (np.asarray(chunk.x[::stride], dtype=np.float64) - ox).astype(np.float32)
-            ys = (np.asarray(chunk.y[::stride], dtype=np.float64) - oy).astype(np.float32)
-            zs = (np.asarray(chunk.z[::stride], dtype=np.float64) - oz).astype(np.float32)
+            xs_raw = np.asarray(chunk.x[::stride], dtype=np.float64)
+            ys_raw = np.asarray(chunk.y[::stride], dtype=np.float64)
+            zs_raw = np.asarray(chunk.z[::stride], dtype=np.float64)
+            finite_mask = np.isfinite(xs_raw) & np.isfinite(ys_raw) & np.isfinite(zs_raw)
+            if not np.any(finite_mask):
+                if progress_cb and total_points > 0:
+                    pct = min(75, max(2, int(processed * 75 / total_points)))
+                    progress_cb(pct)
+                continue
+
+            xs_raw = xs_raw[finite_mask]
+            ys_raw = ys_raw[finite_mask]
+            zs_raw = zs_raw[finite_mask]
+            if not origin_initialized:
+                ox = float(np.min(xs_raw))
+                oy = float(np.min(ys_raw))
+                oz = float(np.min(zs_raw))
+                origin_initialized = True
+
+            xs = (xs_raw - ox).astype(np.float32)
+            ys = (ys_raw - oy).astype(np.float32)
+            zs = (zs_raw - oz).astype(np.float32)
             if len(xs) > 0:
                 chunks.append(np.column_stack((xs, ys, zs)))
                 if has_rgb:
-                    r_arr = np.asarray(chunk.red[::stride])
-                    g_arr = np.asarray(chunk.green[::stride])
-                    b_arr = np.asarray(chunk.blue[::stride])
+                    r_arr = np.asarray(chunk.red[::stride])[finite_mask]
+                    g_arr = np.asarray(chunk.green[::stride])[finite_mask]
+                    b_arr = np.asarray(chunk.blue[::stride])[finite_mask]
                     ch_max = max(int(np.max(r_arr)), int(np.max(g_arr)), int(np.max(b_arr)))
                     if ch_max > 255 and not rgb_is_16bit:
                         rgb_is_16bit = True
@@ -149,7 +185,7 @@ def build_scene_index(
                     rgb_chunks.append(np.column_stack((r8, g8, b8)))
                 if has_intensity:
                     inten_chunks.append(
-                        np.clip(np.asarray(chunk.intensity[::stride]), 0, 65535).astype(np.uint16)
+                        np.clip(np.asarray(chunk.intensity[::stride])[finite_mask], 0, 65535).astype(np.uint16)
                     )
 
             if progress_cb and total_points > 0:
@@ -172,8 +208,28 @@ def build_scene_index(
     inten_chunks.clear()
 
     indexed_points = int(len(pts))
-    span_x = max(cell_size_f, float(maxs[0] - ox) + cell_size_f) if np.isfinite(maxs[0]) else cell_size_f
-    span_y = max(cell_size_f, float(maxs[1] - oy) + cell_size_f) if np.isfinite(maxs[1]) else cell_size_f
+    if indexed_points > 0:
+        min_rel = np.min(pts, axis=0)
+        max_rel = np.max(pts, axis=0)
+        if float(min_rel[0]) < 0.0 or float(min_rel[1]) < 0.0 or float(min_rel[2]) < 0.0:
+            shift_x = float(min_rel[0]) if float(min_rel[0]) < 0.0 else 0.0
+            shift_y = float(min_rel[1]) if float(min_rel[1]) < 0.0 else 0.0
+            shift_z = float(min_rel[2]) if float(min_rel[2]) < 0.0 else 0.0
+            pts[:, 0] -= np.float32(shift_x)
+            pts[:, 1] -= np.float32(shift_y)
+            pts[:, 2] -= np.float32(shift_z)
+            ox += shift_x
+            oy += shift_y
+            oz += shift_z
+            min_rel = np.min(pts, axis=0)
+            max_rel = np.max(pts, axis=0)
+        mins = np.array([ox + float(min_rel[0]), oy + float(min_rel[1]), oz + float(min_rel[2])], dtype=np.float64)
+        maxs = np.array([ox + float(max_rel[0]), oy + float(max_rel[1]), oz + float(max_rel[2])], dtype=np.float64)
+        span_x = max(cell_size_f, float(max_rel[0]) + cell_size_f)
+        span_y = max(cell_size_f, float(max_rel[1]) + cell_size_f)
+    else:
+        span_x = cell_size_f
+        span_y = cell_size_f
     grid_nx = max(1, int(math.ceil(span_x / cell_size_f)))
     grid_ny = max(1, int(math.ceil(span_y / cell_size_f)))
 
@@ -213,13 +269,14 @@ def build_scene_index(
     if progress_cb:
         progress_cb(92)
 
-    pts_tmp = index_dir / "points.bin.tmp"
+    uid = uuid.uuid4().hex[:8]
+    pts_tmp = index_dir / f"points.bin.tmp_{uid}"
     pts_final = index_dir / "points.bin"
-    rgb_tmp = index_dir / "rgb.bin.tmp"
+    rgb_tmp = index_dir / f"rgb.bin.tmp_{uid}"
     rgb_final = index_dir / "rgb.bin"
-    int_tmp = index_dir / "intensity.bin.tmp"
+    int_tmp = index_dir / f"intensity.bin.tmp_{uid}"
     int_final = index_dir / "intensity.bin"
-    meta_tmp = index_dir / "meta.npz.tmp.npz"
+    meta_tmp = index_dir / f"meta.npz.tmp_{uid}.npz"
     meta_final = index_dir / "meta.npz"
 
     written_ok = False
@@ -271,7 +328,7 @@ def build_scene_index(
                 p_tmp.unlink(missing_ok=True)
             except OSError:
                 pass
-        if not written_ok:
+        if not written_ok and not is_index_ready(index_dir):
             for p_part in (ready_file, pts_final, rgb_final, int_final, meta_final):
                 try:
                     p_part.unlink(missing_ok=True)
@@ -283,18 +340,25 @@ def build_scene_index(
     return index_dir
 
 
-def cleanup_old_format_indexes(cache_root: Optional[Path] = None) -> int:
-    """Удаляет устаревшие папки пространственного индекса предыдущих версий формата (не равных INDEX_FORMAT_VERSION)."""
+def cleanup_old_format_indexes(cache_root: Optional[Path] = None, stale_incomplete_age_sec: float = 600.0) -> int:
+    """Удаляет устаревшие папки пространственного индекса предыдущих версий формата и заброшенные неполные сборки."""
     base = Path(cache_root) if cache_root is not None else (get_user_data_dir() / "scene_index")
     if not base.is_dir():
         return 0
     removed = 0
     expected_prefix = f"v{INDEX_FORMAT_VERSION}:"
+    now_ts = time.time()
     for sub in list(base.iterdir()):
         if not sub.is_dir():
             continue
         rf = sub / "ready.flag"
         if not rf.is_file():
+            try:
+                if (now_ts - sub.stat().st_mtime) >= float(stale_incomplete_age_sec):
+                    shutil.rmtree(sub)
+                    removed += 1
+            except OSError:
+                pass
             continue
         try:
             content = rf.read_text(encoding="utf-8", errors="replace").strip()

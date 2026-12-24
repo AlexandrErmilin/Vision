@@ -626,6 +626,7 @@ class ProjectDataManager:
         self.csv_path: Optional[Path] = None
         self.xlsx_path: Optional[Path] = None
         self.gpkg_path: Optional[Path] = None
+        self.gpkg_layer_name: str = 'Tree'
         self.photos_dir: Optional[Path] = None
         self.services_dir: Optional[Path] = None
         self.crs = None
@@ -676,17 +677,19 @@ class ProjectDataManager:
         except OSError:
             self.services_dir = None
 
-        # Индексация всех .las / .laz файлов (исключая photos и Services)
+        # Индексация всех .las / .laz файлов (исключая photos, Services и служебные каталоги)
+        _skip_prefixes = ('_tmp_ren_', '_tmp_undo_merge_', '_orphans_backup_', '.vision_')
         for root, dirs, files in os.walk(self.project_dir):
             root_path = Path(root)
             rel_parts = [p.lower() for p in root_path.relative_to(self.project_dir).parts]
             dirs[:] = [
                 d for d in dirs
                 if d.lower() not in ('photos', 'services', '__macosx')
-                and not d.lower().startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                and not d.startswith('.')
+                and not d.lower().startswith(_skip_prefixes)
             ]
             if any(
-                p in ('photos', 'services', '__macosx') or p.startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                p in ('photos', 'services', '__macosx') or p.startswith('.') or p.startswith(_skip_prefixes)
                 for p in rel_parts
             ):
                 continue
@@ -699,7 +702,9 @@ class ProjectDataManager:
                     if is_project_root:
                         self._root_cloud_candidates.append(fp)
                     self.las_index[f] = fp
+                    self.las_index[f.lower()] = fp
                     self.las_index[fp.stem] = fp
+                    self.las_index[fp.stem.lower()] = fp
 
         # Индексация окружностей ствола в папке Services/ (01_Best_Ring, 02_Ring_Plus2cm, 03_Ring_Plus4cm)
         if self.services_dir is not None and self.services_dir.is_dir():
@@ -726,19 +731,25 @@ class ProjectDataManager:
                         self.service_rings_index.setdefault(base_key, {}).setdefault(ring_key, fp)
 
         # Индексация фотографий и масок
+        _photo_skip_dirs = ('basemaps', 'maps', 'ortho', 'подложки', 'services', '__macosx')
         search_photo_dirs = [self.photos_dir] if self.photos_dir else [self.project_dir]
         for p_dir in search_photo_dirs:
             if p_dir and p_dir.exists():
+                is_root_scan = (self.photos_dir is None)
                 for root, dirs, files in os.walk(p_dir):
                     rel_parts = [p.lower() for p in Path(root).relative_to(self.project_dir).parts]
                     dirs[:] = [
                         d for d in dirs
-                        if not d.lower().startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                        if not d.startswith('.')
+                        and not d.lower().startswith(_skip_prefixes)
+                        and not (is_root_scan and len(rel_parts) == 0 and d.lower() in _photo_skip_dirs)
                     ]
                     if any(
-                        p.startswith(('_tmp_ren_', '_orphans_backup_', '.vision_'))
+                        p.startswith('.') or p.startswith(_skip_prefixes)
                         for p in rel_parts
                     ):
+                        continue
+                    if is_root_scan and rel_parts and rel_parts[0] in _photo_skip_dirs:
                         continue
 
                     # Исключаем папку photos/config из поиска фотографий
@@ -867,13 +878,17 @@ class ProjectDataManager:
         self._rebuild_indexes()
 
         # Поиск табличных файлов (с приоритетом проектных *_Tree_WGS.*)
+        def _is_ignored_table(p: Path) -> bool:
+            nl = p.name.lower()
+            return p.name.startswith(('~$', '.')) or nl.startswith('проверка_проекта_')
+
         def _split_candidates(pattern_pref: str, pattern_all: str) -> Tuple[List[Path], List[Path]]:
             pref = sorted(
-                [p for p in self.project_dir.glob(pattern_pref) if not p.name.startswith(('~$', '.'))],
+                [p for p in self.project_dir.glob(pattern_pref) if not _is_ignored_table(p)],
                 key=lambda p: p.name,
             )
             all_cands = sorted(
-                [p for p in self.project_dir.glob(pattern_all) if not p.name.startswith(('~$', '.'))],
+                [p for p in self.project_dir.glob(pattern_all) if not _is_ignored_table(p)],
                 key=lambda p: p.name,
             )
             return pref, all_cands
@@ -906,11 +921,28 @@ class ProjectDataManager:
             except Exception:
                 return False
 
+        def _read_gpkg_with_layer(path: Path):
+            layer_name = 'Tree'
+            try:
+                import pyogrio
+                layers = pyogrio.list_layers(str(path))
+                if layers is not None and len(layers) > 0:
+                    names = [str(row[0]) for row in layers]
+                    if 'Tree' in names:
+                        layer_name = 'Tree'
+                    elif names:
+                        layer_name = names[0]
+            except Exception:
+                layer_name = 'Tree'
+            gdf = gpd.read_file(path, layer=layer_name) if layer_name else gpd.read_file(path)
+            return gdf, (layer_name or 'Tree')
+
         def _try_gpkg(path: Optional[Path]) -> bool:
             if not path or gpd is None:
                 return False
             try:
-                gdf = gpd.read_file(path)
+                gdf, layer_name = _read_gpkg_with_layer(path)
+                self.gpkg_layer_name = layer_name
                 self.crs = gdf.crs
                 self.df = pd.DataFrame(gdf)
                 return True
@@ -934,7 +966,8 @@ class ProjectDataManager:
         # Если GPKG существует, подгружаем геометрию и CRS для сохранения
         if self.gpkg_path and gpd is not None and not self.df.empty:
             try:
-                gdf = gpd.read_file(self.gpkg_path)
+                gdf, layer_name = _read_gpkg_with_layer(self.gpkg_path)
+                self.gpkg_layer_name = layer_name
                 self.crs = gdf.crs
                 if 'geometry' in gdf.columns:
                     geom_assigned = False
@@ -961,19 +994,23 @@ class ProjectDataManager:
                 except Exception:
                     scene_resolved = self.scene_cloud_path
             rows = []
+            seen_las_paths = set()
             for fname, las_p in sorted(self.las_index.items()):
                 if '.' not in fname:  # Только полные имена файлов
                     continue
-                if scene_resolved is not None:
-                    try:
-                        if las_p.resolve() == scene_resolved:
-                            continue
-                    except Exception:
-                        if las_p == self.scene_cloud_path:
-                            continue
-                lform = get_lifeform_name_for_filename(fname)
+                try:
+                    res_p = las_p.resolve()
+                except Exception:
+                    res_p = las_p
+                if res_p in seen_las_paths:
+                    continue
+                seen_las_paths.add(res_p)
+                if scene_resolved is not None and res_p == scene_resolved:
+                    continue
+                actual_name = las_p.name
+                lform = get_lifeform_name_for_filename(actual_name)
                 rows.append({
-                    'FileName': fname,
+                    'FileName': actual_name,
                     'LifeForm': lform,
                     'Species': '',
                     'Diam_cm': 0.0,
@@ -1361,17 +1398,25 @@ class ProjectDataManager:
             bytes_per_line = ch * w
             qimg = QtGui.QImage(mask_rgba.data, w, h, bytes_per_line, QtGui.QImage.Format.Format_RGBA8888).copy()
             if apply_exif_after and tr_cls is not None:
+                # В Qt6 значения Transformation являются битовыми флагами (например, Rotate270=7, FlipAndRotate90=6),
+                # поэтому сравниваем точные значения, а не побитовые маски.
                 xform = QtGui.QTransform()
-                if trans & tr_cls.TransformationMirror:
+                if trans == tr_cls.TransformationMirror:
                     xform.scale(-1, 1)
-                if trans & tr_cls.TransformationFlip:
+                elif trans == tr_cls.TransformationFlip:
                     xform.scale(1, -1)
-                if trans == tr_cls.TransformationRotate90 or trans == tr_cls.TransformationMirrorAndRotate90:
-                    xform.rotate(90)
                 elif trans == tr_cls.TransformationRotate180:
                     xform.rotate(180)
+                elif trans == tr_cls.TransformationRotate90:
+                    xform.rotate(90)
                 elif trans == tr_cls.TransformationRotate270:
                     xform.rotate(270)
+                elif trans == tr_cls.TransformationMirrorAndRotate90:
+                    xform.scale(-1, 1)
+                    xform.rotate(90)
+                elif trans == tr_cls.TransformationFlipAndRotate90:
+                    xform.scale(1, -1)
+                    xform.rotate(90)
                 if not xform.isIdentity():
                     qimg = qimg.transformed(xform)
             pix = QtGui.QPixmap.fromImage(qimg)
@@ -1382,11 +1427,11 @@ class ProjectDataManager:
 
     def get_las_path_for_row(self, row_dict: Dict[str, Any]) -> Optional[Path]:
         fn = str(row_dict.get('FileName', '')).strip()
-        if fn in self.las_index:
-            return self.las_index[fn]
-        stem = Path(fn).stem
-        if stem in self.las_index:
-            return self.las_index[stem]
+        if not fn:
+            return None
+        for key in (fn, fn.lower(), Path(fn).stem, Path(fn).stem.lower()):
+            if key in self.las_index:
+                return self.las_index[key]
         return None
 
     def has_service_rings(self) -> bool:
@@ -2118,6 +2163,8 @@ class ProjectDataManager:
             except Exception:
                 pass
             self.df = orig_df
+            self.camera_meta = orig_camera_meta
+            self.camera_meta_path = orig_camera_meta_path
             self._rebuild_indexes()
 
         try:
@@ -2598,6 +2645,12 @@ class ProjectDataManager:
         if dst.exists():
             shutil.copy2(str(dst), str(dst.with_suffix(bak_suffix)))
         os.replace(str(src_tmp), str(dst))
+        if dst.suffix.lower() == '.gpkg':
+            for sidecar in (f"{dst.name}-wal", f"{dst.name}-shm", f"{dst.name}-journal"):
+                try:
+                    dst.with_name(sidecar).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def save_changes(self, updated_df: pd.DataFrame) -> Tuple[bool, str]:
         """Атомарно сохраняет обновлённую таблицу во все существующие форматы проекта (.csv, .xlsx, .gpkg)."""
@@ -2645,46 +2698,56 @@ class ProjectDataManager:
                 gdf_to_save = None
                 if 'geometry' in updated_df.columns:
                     geom_series = updated_df['geometry']
-                    if geom_series is not None and len(geom_series) > 0 and isinstance(geom_series.iloc[0], str):
-                        try:
-                            import shapely.wkt
-                            geom_series = geom_series.apply(
-                                lambda v: shapely.wkt.loads(v)
-                                if isinstance(v, str) and v.startswith(('POINT', 'POLYGON', 'LINESTRING'))
-                                else v
-                            )
-                        except Exception:
-                            pass
+                    if geom_series is not None and len(geom_series) > 0:
+                        has_wkt_str = geom_series.apply(lambda v: isinstance(v, str)).any()
+                        if has_wkt_str:
+                            try:
+                                import shapely.wkt
+                                geom_series = geom_series.apply(
+                                    lambda v: shapely.wkt.loads(v)
+                                    if isinstance(v, str) and v.strip().upper().startswith(('POINT', 'POLYGON', 'LINESTRING', 'MULTI', 'GEOMETRYCOLLECTION'))
+                                    else (None if isinstance(v, str) else v)
+                                )
+                            except Exception:
+                                pass
                     gdf_to_save = gpd.GeoDataFrame(updated_df, geometry=geom_series, crs=crs_to_use)
                 elif target_gpkg.exists():
-                    orig_gdf = gpd.read_file(target_gpkg)
+                    layer_to_read = getattr(self, 'gpkg_layer_name', None) or 'Tree'
+                    try:
+                        orig_gdf = gpd.read_file(target_gpkg, layer=layer_to_read)
+                    except Exception:
+                        orig_gdf = gpd.read_file(target_gpkg)
                     gpkg_crs = orig_gdf.crs or crs_to_use
                     if gpkg_crs is None and 'WGS' in target_gpkg.name:
                         gpkg_crs = "EPSG:4326"
                     if 'FileName' in orig_gdf.columns and 'FileName' in export_df.columns:
-                        fn_to_geom = dict(zip(orig_gdf['FileName'], orig_gdf.geometry))
-                        aligned_geom = [fn_to_geom.get(fn, None) for fn in export_df['FileName']]
+                        from collections import deque
+                        fn_to_geoms: Dict[str, deque] = {}
+                        for fn_val, g_val in zip(orig_gdf['FileName'].astype(str), orig_gdf.geometry):
+                            fn_to_geoms.setdefault(fn_val.strip().lower(), deque()).append(g_val)
+                        aligned_geom = []
+                        for fn_val in export_df['FileName'].astype(str):
+                            q = fn_to_geoms.get(fn_val.strip().lower())
+                            aligned_geom.append(q.popleft() if q else None)
                         if any(g is not None for g in aligned_geom):
-                            for i, g in enumerate(aligned_geom):
-                                if g is None and i < len(orig_gdf):
-                                    aligned_geom[i] = orig_gdf.geometry.iloc[i]
                             gdf_to_save = gpd.GeoDataFrame(export_df, geometry=aligned_geom, crs=gpkg_crs)
                         elif len(orig_gdf) == len(export_df):
                             gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
                         else:
-                            gdf_to_save = orig_gdf
+                            gdf_to_save = gpd.GeoDataFrame(export_df, geometry=[None] * len(export_df), crs=gpkg_crs)
                     elif len(orig_gdf) == len(export_df):
                         gdf_to_save = gpd.GeoDataFrame(export_df, geometry=orig_gdf.geometry.values, crs=gpkg_crs)
                     else:
-                        gdf_to_save = orig_gdf
+                        gdf_to_save = gpd.GeoDataFrame(export_df, geometry=[None] * len(export_df), crs=gpkg_crs)
 
                 if gdf_to_save is not None:
                     if gdf_to_save.crs is None and 'WGS' in target_gpkg.name:
                         gdf_to_save = gdf_to_save.set_crs("EPSG:4326")
                     tmp_gpkg = target_gpkg.with_name(f".{target_gpkg.stem}.tmp_{uid}.gpkg")
+                    layer_to_write = getattr(self, 'gpkg_layer_name', None) or 'Tree'
                     with warnings.catch_warnings():
                         warnings.filterwarnings("ignore", message=r".*'crs' was not provided.*", category=UserWarning)
-                        gdf_to_save.to_file(str(tmp_gpkg), driver='GPKG', layer='Tree')
+                        gdf_to_save.to_file(str(tmp_gpkg), driver='GPKG', layer=layer_to_write)
                     staged.append((tmp_gpkg, target_gpkg, '.gpkg.bak', 'GPKG'))
 
             # Все временные файлы успешно записаны — атомарно подменяем оригиналы с созданием .bak

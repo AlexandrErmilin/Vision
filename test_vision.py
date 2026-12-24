@@ -2152,13 +2152,13 @@ def run_vision_tests():
             win.point_cloud_view.plotter.close = orig_plotter_close
 
         # --- Section 25: Production Version, Frozen Paths, Auto-Updater & GUI Launcher ---
-        print("\n--- Testing Section 25: Version 2.5.1, Auto-Updater & Launcher ---")
+        print("\n--- Testing Section 25: Version 2.5.2, Auto-Updater & Launcher ---")
         import time
         import zipfile
         import version as ver_mod
         import updater as upd_mod
 
-        assert ver_mod.APP_VERSION == "2.5.1"
+        assert ver_mod.APP_VERSION == "2.5.2"
         assert ver_mod.GITHUB_OWNER == "AlexandrErmilin"
         assert ver_mod.GITHUB_REPO == "Vision"
         assert ver_mod.APP_VERSION in win.windowTitle()
@@ -4095,6 +4095,165 @@ def run_vision_tests():
         assert win.table_model.rowCount() == 4
 
         print("[Pass] Section 35 Merge Parts Undo verified.")
+
+        # --- Section 36: Version 2.5.2 Deep Refactoring & 25-Scenario Regressions ---
+        print("\n--- Testing Section 36: Version 2.5.2 Refactoring & Regressions ---")
+
+        # 36.1 Updater HTTP 403 web-redirect fallback & ETag cache
+        import unittest.mock as _mock
+        import updater as _upd_36
+
+        _fake_cache = test_dir / "upd_cache_36.json"
+        with _mock.patch.object(_upd_36, "_update_cache_path", return_value=_fake_cache):
+            _resp_403 = _mock.MagicMock()
+            _resp_403.status_code = 403
+            _resp_403.headers = {"X-RateLimit-Reset": str(int(time.time()) + 600)}
+            _resp_web = _mock.MagicMock()
+            _resp_web.status_code = 200
+            _resp_web.url = "https://github.com/AlexandrErmilin/Vision/releases/tag/v9.9.9"
+            _resp_head = _mock.MagicMock()
+            _resp_head.status_code = 200
+            _resp_head.headers = {"Content-Length": "12345"}
+            _fake_sess = _mock.MagicMock()
+            _fake_sess.get.side_effect = [_resp_403, _resp_web]
+            _fake_sess.head.return_value = _resp_head
+            with _mock.patch("updater.requests.Session", return_value=_fake_sess):
+                _w36 = _upd_36.UpdateCheckWorker()
+                _got_upd = []
+                _got_err = []
+                _w36.update_available.connect(lambda info: _got_upd.append(info))
+                _w36.check_failed.connect(lambda msg: _got_err.append(msg))
+                _w36.run()
+                assert not _got_err, f"Unexpected 403 fallback error: {_got_err}"
+                assert len(_got_upd) == 1 and _got_upd[0].version == "9.9.9"
+
+        # 36.2 attribute_model: ignore Проверка_проекта_*.csv, _tmp_undo_merge_*, basemaps/, case-insensitive LAS, GPKG custom layer
+        s36_dir = test_dir / "sec36_proj"
+        create_mock_tree_las(s36_dir / "t" / "t_0001.las")
+        create_mock_tree_las(s36_dir / "a" / "a_0001.las")
+        create_mock_tree_las(s36_dir / "t" / "t_0002.v2.las")
+        (s36_dir / "_tmp_undo_merge_abc").mkdir(parents=True, exist_ok=True)
+        create_mock_tree_las(s36_dir / "_tmp_undo_merge_abc" / "t_ghost.las")
+        (s36_dir / "basemaps").mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(s36_dir / "basemaps" / "t_0001_ortho.jpg"), np.zeros((32, 32, 3), dtype=np.uint8))
+        # Decoy report CSV alphabetically BEFORE s36_Tree_WGS.csv
+        (s36_dir / "Проверка_проекта_2026.csv").write_text("Уровень;Категория\nОшибка;Тест\n", encoding="utf-8-sig")
+        df_36 = pd.DataFrame([
+            {"FileName": "t_0001.las", "LifeForm": "Дерево", "Species": "Сосна", "Diam_cm": 20.0, "Height_m": 12.0, "Crown_Area_m2": 5.0, "Status": "Особый статус", "Lat": 55.75, "Lon": 37.61, "photos": ""},
+            {"FileName": "a_0001.las", "LifeForm": "Антропогенный объект", "Species": "", "Diam_cm": 0.0, "Height_m": 3.0, "Crown_Area_m2": 2.0, "Status": "Хорошее", "Lat": 55.751, "Lon": 37.611, "photos": ""},
+            {"FileName": "t_0002.v2.las", "LifeForm": "Дерево", "Species": "Ель", "Diam_cm": 25.0, "Height_m": 14.0, "Crown_Area_m2": 6.0, "Status": "Хорошее", "Lat": 95.0, "Lon": 37.612, "photos": ""},
+        ])
+        df_36.to_csv(s36_dir / "s36_Tree_WGS.csv", index=False, encoding="utf-8-sig")
+        if gpd is not None:
+            from shapely.geometry import Point as _Pt36
+            gdf_36 = gpd.GeoDataFrame(
+                df_36.copy(),
+                geometry=[_Pt36(37.61, 55.75), _Pt36(37.611, 55.751), _Pt36(37.612, 55.75)],
+                crs="EPSG:4326",
+            )
+            gdf_36.to_file(str(s36_dir / "s36_Tree_WGS.gpkg"), driver="GPKG", layer="CustomLayer36")
+
+        dm_36 = ProjectDataManager(s36_dir)
+        assert dm_36.csv_path is not None and dm_36.csv_path.name == "s36_Tree_WGS.csv"
+        assert "t_ghost.las" not in dm_36.las_index
+        assert dm_36.get_las_path_for_row({"FileName": "T_0001.LAS"}) is not None
+        assert not dm_36.get_photos_for_row({"FileName": "t_0001.las"}), "basemaps/ image must not be indexed as tree photo"
+        if gpd is not None:
+            assert dm_36.gpkg_layer_name == "CustomLayer36"
+            wal_p = s36_dir / "s36_Tree_WGS.gpkg-wal"
+            wal_p.write_bytes(b"stale")
+            ok_s36, _ = dm_36.save_changes(dm_36.df.drop(columns=["geometry"], errors="ignore"))
+            assert ok_s36
+            assert not wal_p.exists(), "Stale .gpkg-wal sidecar must be removed on save"
+            import pyogrio as _pyogrio_36
+            assert "CustomLayer36" in [str(x[0]) for x in _pyogrio_36.list_layers(str(s36_dir / "s36_Tree_WGS.gpkg"))]
+
+        # 36.3 project_validator: WGS84 bounds, _tmp_undo_merge_, no photo warning for 'a', dotted filename not orphan
+        (s36_dir / ".vision_trash").mkdir(parents=True, exist_ok=True)
+        rep_36 = validate_project(dm_36)
+        msgs_36 = " | ".join(i.message for i in rep_36["issues"])
+        assert "_tmp_undo_merge_abc" in msgs_36
+        assert ".vision_trash" in msgs_36
+        assert "вне диапазона WGS84" in msgs_36
+        assert not any(i.filename == "a_0001.las" and "ни одной фотографии" in i.message for i in rep_36["issues"])
+        assert not any(i.filename == "t_0002.v2.las" and "Неучтённый файл" in i.message for i in rep_36["issues"])
+
+        # 36.4 scene_cloud_index: stale zeroed header bounds, NaN filtering, negative cell_size, stale dir cleanup
+        from scene_cloud_index import build_scene_index as _bsi36, SceneCloudIndex as _SCI36, cleanup_old_format_indexes as _cleanup36
+        bad_hdr_las = test_dir / "bad_hdr_scene.las"
+        _hdr_b = laspy.LasHeader(point_format=3, version="1.2")
+        _hdr_b.offsets = [0.0, 0.0, 0.0]
+        _hdr_b.scales = [0.001, 0.001, 0.001]
+        _las_b = laspy.LasData(_hdr_b)
+        _las_b.x = np.array([0.0, 10.0, 20.0])
+        _las_b.y = np.array([0.0, 10.0, 20.0])
+        _las_b.z = np.array([0.0, 5.0, 10.0])
+        _las_b.write(str(bad_hdr_las))
+        _idx_cache_36 = test_dir / "idx_cache_36"
+        _stale_dir = _idx_cache_36 / "stale_incomplete"
+        _stale_dir.mkdir(parents=True, exist_ok=True)
+        os.utime(_stale_dir, (time.time() - 3600, time.time() - 3600))
+        assert _cleanup36(cache_root=_idx_cache_36) >= 1
+        assert not _stale_dir.exists()
+        _idx_dir_36 = _bsi36(bad_hdr_las, cache_root=_idx_cache_36, cell_size=-2.0)
+        assert _idx_dir_36 is not None
+        _sci_36 = _SCI36(_idx_dir_36)
+        assert _sci_36.grid_nx >= 4 and _sci_36.cell_size > 0
+        _q_pts, _, _ = _sci_36.query_cylinder_with_attrs(20.0, 20.0, 0.0, 1.0)
+        assert len(_q_pts) == 1
+        _sci_36.close()
+
+        # 36.5 merge_parts_dialog: corrupt .las sets point_count=0 and load_error
+        from merge_parts_dialog import _load_part_preview as _lpp36
+        _corrupt_p = s36_dir / "corrupt_part.las"
+        _corrupt_p.write_bytes(b"NOT_A_VALID_LAS_FILE")
+        _dm_corrupt = ProjectDataManager(s36_dir)
+        _it_bad = _lpp36(0, {"FileName": "corrupt_part.las"}, _dm_corrupt)
+        assert _it_bad.point_count == 0 and bool(_it_bad.load_error)
+
+        # 36.6 map_basemaps & map_styles: reject vector MBTiles (pbf) and update auto-labels on bin change
+        import sqlite3 as _sq36
+        from map_basemaps import MbtilesReader as _MbR36
+        from map_styles import normalize_diameter_bins as _ndb36
+        _vec_mb = test_dir / "vec_test.mbtiles"
+        _c36 = _sq36.connect(str(_vec_mb))
+        _c36.execute("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data BLOB)")
+        _c36.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+        _c36.execute("INSERT INTO metadata VALUES ('format', 'pbf')")
+        _c36.commit()
+        _c36.close()
+        _mb_rejected = False
+        try:
+            _MbR36(_vec_mb)
+        except ValueError:
+            _mb_rejected = True
+        assert _mb_rejected, "MbtilesReader must reject vector pbf tiles"
+        _bins36 = _ndb36([
+            {"max_cm": 15.0, "color": "#111111", "label": "до 10 см"},
+            {"max_cm": None, "color": "#222222", "label": "более 10 см"},
+        ])
+        assert _bins36[0]["label"] == "до 15 см" and _bins36[1]["label"] == "более 15 см"
+
+        # 36.7 GUI: custom Status preserved in inspector & EditableDropdown Tab doesn't emit editingCommitted
+        win.load_project(s36_dir)
+        app.processEvents()
+        win.select_source_row(0)
+        app.processEvents()
+        assert win.insp_status.currentText() == "Особый статус", (
+            f"Expected custom Status preserved, got '{win.insp_status.currentText()}'"
+        )
+        from ui_common import EditableDropdown as _ED36
+        _ed = _ED36(items=["Берёза", "Сосна"])
+        _ed_committed = []
+        _ed.editingCommitted.connect(lambda: _ed_committed.append(True))
+        _ed.setText("Бер")
+        _ed._show_popup_for_prefix("Бер", highlight_first=True)
+        _tab_ev = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Tab, QtCore.Qt.KeyboardModifier.NoModifier)
+        QtWidgets.QApplication.sendEvent(_ed, _tab_ev)
+        assert not _ed_committed, "Tab in EditableDropdown must not emit editingCommitted"
+        _ed.deleteLater()
+
+        print("[Pass] Section 36 Version 2.5.2 regressions verified.")
 
         if win.table_model:
             win.table_model.is_dirty = False

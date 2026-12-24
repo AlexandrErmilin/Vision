@@ -237,9 +237,11 @@ def main() -> int:
     app.processEvents()
 
     initial_dir = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
-    window = VisionMainWindow(initial_dir)
+    window = VisionMainWindow(None)
     window.show()
     splash.finish(window)
+    if initial_dir:
+        QtCore.QTimer.singleShot(0, lambda d=initial_dir: window.load_project(d))
     return app.exec()
 
 

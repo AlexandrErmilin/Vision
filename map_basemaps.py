@@ -598,6 +598,21 @@ def load_raster_pixmap(path: Path, max_dim: int = 3072) -> QtGui.QPixmap:
             mat = cv2.imdecode(raw_bytes, cv2.IMREAD_UNCHANGED)
             if mat is None or mat.size == 0:
                 raise ValueError(f"Не удалось открыть растр «{p.name}»: {pil_err}") from pil_err
+            if mat.dtype == np.uint16:
+                mat = (mat >> 8).astype(np.uint8)
+            elif mat.dtype != np.uint8:
+                mat_f = mat.astype(np.float32)
+                finite = np.isfinite(mat_f)
+                if np.any(finite):
+                    vmin = float(np.min(mat_f[finite]))
+                    vmax = float(np.max(mat_f[finite]))
+                    if vmax > vmin:
+                        mat_f = np.where(finite, (mat_f - vmin) * (255.0 / (vmax - vmin)), 0.0)
+                    else:
+                        mat_f = np.zeros_like(mat_f)
+                else:
+                    mat_f = np.zeros_like(mat_f)
+                mat = np.clip(mat_f, 0, 255).astype(np.uint8)
             if mat.ndim == 2:
                 rgb = cv2.cvtColor(mat, cv2.COLOR_GRAY2RGB)
                 pil_fallback = Image.fromarray(rgb, mode="RGB")
@@ -640,36 +655,43 @@ class MbtilesReader:
 
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         try:
-            self._conn.execute("PRAGMA query_only = ON;")
-        except sqlite3.DatabaseError:
-            pass
+            try:
+                self._conn.execute("PRAGMA query_only = ON;")
+            except sqlite3.DatabaseError:
+                pass
 
-        cur = self._conn.cursor()
-        has_tiles = cur.execute(
-            "SELECT name FROM sqlite_master WHERE name='tiles' AND type IN ('table', 'view')"
-        ).fetchone()
-        if not has_tiles:
+            cur = self._conn.cursor()
+            has_tiles = cur.execute(
+                "SELECT name FROM sqlite_master WHERE name='tiles' AND type IN ('table', 'view')"
+            ).fetchone()
+            if not has_tiles:
+                raise ValueError(f"В файле «{self.path.name}» отсутствует таблица или представление tiles.")
+
+            self.metadata: Dict[str, str] = {}
+            has_meta = cur.execute(
+                "SELECT name FROM sqlite_master WHERE name='metadata' AND type IN ('table', 'view')"
+            ).fetchone()
+            if has_meta:
+                for k, v in cur.execute("SELECT name, value FROM metadata"):
+                    if k is not None and v is not None:
+                        self.metadata[str(k).lower()] = str(v)
+
+            self.name: str = self.metadata.get("name") or self.path.stem
+            self.format: str = self.metadata.get("format", "").lower()
+            if self.format in ("pbf", "mvt"):
+                raise ValueError(
+                    f"Файл «{self.path.name}» содержит векторные тайлы ({self.format}). Поддерживаются только растровые MBTiles (PNG/JPEG/WebP)."
+                )
+
+            z_row = cur.execute("SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles").fetchone()
+            db_min_z = int(z_row[0]) if z_row and z_row[0] is not None else 0
+            db_max_z = int(z_row[1]) if z_row and z_row[1] is not None else 18
+
+            self.min_zoom = max(0, int(safe_float(self.metadata.get("minzoom", db_min_z), db_min_z)))
+            self.max_zoom = max(self.min_zoom, min(22, int(safe_float(self.metadata.get("maxzoom", db_max_z), db_max_z))))
+        except Exception:
             self.close()
-            raise ValueError(f"В файле «{self.path.name}» отсутствует таблица или представление tiles.")
-
-        self.metadata: Dict[str, str] = {}
-        has_meta = cur.execute(
-            "SELECT name FROM sqlite_master WHERE name='metadata' AND type IN ('table', 'view')"
-        ).fetchone()
-        if has_meta:
-            for k, v in cur.execute("SELECT name, value FROM metadata"):
-                if k is not None and v is not None:
-                    self.metadata[str(k).lower()] = str(v)
-
-        self.name: str = self.metadata.get("name") or self.path.stem
-        self.format: str = self.metadata.get("format", "").lower()
-
-        z_row = cur.execute("SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles").fetchone()
-        db_min_z = int(z_row[0]) if z_row and z_row[0] is not None else 0
-        db_max_z = int(z_row[1]) if z_row and z_row[1] is not None else 18
-
-        self.min_zoom = max(0, int(safe_float(self.metadata.get("minzoom", db_min_z), db_min_z)))
-        self.max_zoom = max(self.min_zoom, min(22, int(safe_float(self.metadata.get("maxzoom", db_max_z), db_max_z))))
+            raise
 
         self.bounds_wgs84: Optional[Tuple[float, float, float, float]] = None
         raw_bounds = self.metadata.get("bounds", "")

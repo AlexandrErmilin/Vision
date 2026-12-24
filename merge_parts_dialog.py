@@ -116,10 +116,12 @@ def _load_part_preview(
                 xs = np.asarray(chunk.x[::stride], dtype=np.float64)
                 ys = np.asarray(chunk.y[::stride], dtype=np.float64)
                 zs = np.asarray(chunk.z[::stride], dtype=np.float64)
-                if len(xs) > 0:
-                    chunks.append(np.column_stack((xs, ys, zs)))
+                finite_mask = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(zs)
+                if np.any(finite_mask):
+                    chunks.append(np.column_stack((xs[finite_mask], ys[finite_mask], zs[finite_mask])))
             if not chunks:
-                item.load_error = "Не удалось прочитать точки"
+                item.point_count = 0
+                item.load_error = "Не удалось прочитать корректные точки (NaN/Inf)"
                 return item
             pts = np.vstack(chunks) if len(chunks) > 1 else chunks[0]
             if len(pts) > max_sample_points:
@@ -134,6 +136,11 @@ def _load_part_preview(
             item.centroid_xy = (cx, cy)
             item.z_range = (float(min_z), float(max_z))
     except Exception as ex:
+        item.point_count = 0
+        item.sample_xyz = None
+        item.bbox_xy = None
+        item.centroid_xy = None
+        item.z_range = None
         item.load_error = f"Ошибка чтения: {ex}"
 
     return item
@@ -393,12 +400,36 @@ class MergePartsDialog(QtWidgets.QDialog):
     def _load_items(self, df, initial_primary_row: Optional[int]) -> None:
         if df is None or df.empty:
             return
-        p_items: List[PartPreviewItem] = []
+        part_rows = []
         for r in range(len(df)):
             row_dict = df.iloc[r].to_dict()
-            if self.project_manager.get_class_of_row(row_dict) != "p":
-                continue
-            p_items.append(_load_part_preview(r, row_dict, self.project_manager))
+            if self.project_manager.get_class_of_row(row_dict) == "p":
+                part_rows.append((r, row_dict))
+
+        p_items: List[PartPreviewItem] = []
+        progress = None
+        if len(part_rows) >= 8:
+            progress = QtWidgets.QProgressDialog(
+                "Загрузка предпросмотра частей...", "Отмена", 0, len(part_rows), self
+            )
+            progress.setWindowTitle("Объединение частей")
+            progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+            progress.setMinimumDuration(0)
+            progress.setValue(0)
+
+        try:
+            for i, (r, row_dict) in enumerate(part_rows):
+                if progress is not None:
+                    progress.setValue(i)
+                    QtWidgets.QApplication.processEvents()
+                    if progress.wasCanceled():
+                        break
+                p_items.append(_load_part_preview(r, row_dict, self.project_manager))
+            if progress is not None:
+                progress.setValue(len(part_rows))
+        finally:
+            if progress is not None:
+                progress.close()
 
         self._items = p_items
         for idx, it in enumerate(self._items):
@@ -678,7 +709,10 @@ class MergePartsDialog(QtWidgets.QDialog):
         )
 
         # Проверка ошибок файлов и большого разброса расстояний
-        missing_files = [it.filename for it in selected_items if it.las_path is None or it.point_count <= 0]
+        missing_files = [
+            it.filename for it in selected_items
+            if it.las_path is None or it.point_count <= 0 or bool(it.load_error)
+        ]
         max_gap = 0.0
         if len(selected_items) >= 2:
             for i in range(len(selected_items)):

@@ -142,21 +142,24 @@ def normalize_diameter_bins(bins: Any) -> List[Dict[str, Any]]:
 
     result: List[Dict[str, Any]] = []
     prev_val: Optional[float] = None
+    _auto_label_re = re.compile(r"^(?:до\s+[\d.,]+\s*см|[\d.,]+[–-][\d.,]+\s*см|более\s+[\d.,]+\s*см|любой диаметр)$", re.IGNORECASE)
     for mv, col, lbl in deduped:
         auto_lbl = f"до {_fmt_bound(mv)} см" if prev_val is None else f"{_fmt_bound(prev_val)}–{_fmt_bound(mv)} см"
+        clean_lbl = "" if (lbl and _auto_label_re.match(lbl.strip())) else lbl
         result.append({
             "max_cm": mv,
             "color": col,
-            "label": lbl or auto_lbl,
+            "label": clean_lbl or auto_lbl,
         })
         prev_val = mv
 
     last_col = open_color if is_valid_hex_color(open_color) else DEFAULT_DIAMETER_BINS[-1]["color"]
     default_open_lbl = f"более {_fmt_bound(prev_val)} см" if prev_val is not None else "любой диаметр"
+    clean_open_lbl = "" if (open_label and _auto_label_re.match(open_label.strip())) else open_label
     result.append({
         "max_cm": None,
         "color": last_col,
-        "label": open_label or default_open_lbl,
+        "label": clean_open_lbl or default_open_lbl,
     })
     return result
 

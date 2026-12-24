@@ -201,6 +201,7 @@ class _TileFetchRunnable(QtCore.QRunnable):
         url: str,
         cache_path: Path,
         emitter: _TileSignalEmitter,
+        stop_event: Optional[threading.Event] = None,
     ):
         super().__init__()
         self.provider = provider
@@ -210,10 +211,13 @@ class _TileFetchRunnable(QtCore.QRunnable):
         self.url = url
         self.cache_path = cache_path
         self.emitter = emitter
+        self.stop_event = stop_event
 
     def run(self):
         tmp_path: Optional[Path] = None
         try:
+            if self.stop_event is not None and self.stop_event.is_set():
+                return
             if self.cache_path.exists() and self.cache_path.stat().st_size > 0:
                 self.emitter.loaded.emit(self.provider, self.z, self.x, self.y, str(self.cache_path))
                 return
@@ -222,7 +226,9 @@ class _TileFetchRunnable(QtCore.QRunnable):
                 "User-Agent": f"Vision-Desktop/{APP_VERSION} (+{GITHUB_REPO_URL})",
                 "Accept": "image/png,image/webp,image/*,*/*;q=0.8",
             }
-            resp = requests.get(self.url, headers=headers, timeout=8)
+            resp = requests.get(self.url, headers=headers, timeout=(3, 6))
+            if self.stop_event is not None and self.stop_event.is_set():
+                return
             if resp.status_code == 200 and resp.content:
                 # Проверяем в рабочем потоке, что с сервера пришло изображение, а не HTML-заглушка
                 probe = QtGui.QImage()
@@ -263,6 +269,7 @@ class TileManager(QtCore.QObject):
         self._failed_until: Dict[Tuple[str, int, int, int], float] = {}
         self._custom_providers: Dict[str, Dict[str, Any]] = {}
         self._shutting_down = False
+        self._stop_event = threading.Event()
 
         self.thread_pool = QtCore.QThreadPool(self)
         self.thread_pool.setMaxThreadCount(4)
@@ -333,7 +340,9 @@ class TileManager(QtCore.QObject):
         url = format_xyz_url(url_tpl, z=z, x=x, y=y, tms_y=bool(cfg.get("tms_y", False)))
 
         self._inflight.add(key)
-        runnable = _TileFetchRunnable(provider, z, x, y, url, disk_path, self._emitter)
+        runnable = _TileFetchRunnable(
+            provider, z, x, y, url, disk_path, self._emitter, stop_event=self._stop_event
+        )
         self.thread_pool.start(runnable)
         return None
 
@@ -367,6 +376,7 @@ class TileManager(QtCore.QObject):
 
     def shutdown(self):
         self._shutting_down = True
+        self._stop_event.set()
         self.thread_pool.clear()
         self.thread_pool.waitForDone(500)
 
@@ -1869,7 +1879,7 @@ class MapStyleDialog(QtWidgets.QDialog):
         if self._rebuilding_bins:
             return
         self.cfg.diameter_bins = normalize_diameter_bins(self.cfg.diameter_bins)
-        self._rebuild_diam_table()
+        QtCore.QTimer.singleShot(0, self._rebuild_diam_table)
 
     def _on_diam_item_changed(self, item: QtWidgets.QTableWidgetItem):
         if self._rebuilding_bins or item.column() != 2:
@@ -2114,7 +2124,14 @@ class MiniMapWindow(QtWidgets.QWidget):
         QtCore.QTimer.singleShot(0, self._update_status)
 
     def _all_custom_basemaps(self) -> List[CustomBasemapEntry]:
-        return list(self._project_basemaps) + list(self._user_basemaps)
+        combined = list(self._project_basemaps) + list(self._user_basemaps)
+        order = getattr(self, "_basemap_order", None)
+        if not order:
+            return combined
+        by_id = {e.id: e for e in combined}
+        ordered = [by_id.pop(eid) for eid in order if eid in by_id]
+        ordered.extend(by_id.values())
+        return ordered
 
     def _sync_custom_basemaps(self):
         combined = self._all_custom_basemaps()
@@ -2124,6 +2141,19 @@ class MiniMapWindow(QtWidgets.QWidget):
             self.btn_custom_basemaps.setText(f"Подложки ({active_cnt})…")
         else:
             self.btn_custom_basemaps.setText("Подложки…")
+        errs = getattr(self.canvas, "_raster_errors", {}) or {}
+        if errs:
+            first_msg = next(iter(errs.values()))
+            self.btn_custom_basemaps.setToolTip(
+                f"Ошибки загрузки подложек ({len(errs)}): {first_msg}"
+            )
+            self.lbl_source.setToolTip(
+                f"Ошибки загрузки подложек ({len(errs)}): {first_msg}"
+            )
+        else:
+            self.btn_custom_basemaps.setToolTip(
+                "Управление пользовательскими подложками (GeoTIFF, MBTiles, XYZ)"
+            )
 
     def set_project_context(self, project_dir: Optional[Path], project_crs: Any = None):
         """Устанавливает контекст текущего проекта и подхватывает подложки из basemaps/, maps/, ortho/."""
@@ -2171,6 +2201,7 @@ class MiniMapWindow(QtWidgets.QWidget):
         )
 
         def _apply_list(entries: List[CustomBasemapEntry]):
+            self._basemap_order = [e.id for e in entries]
             self._project_basemaps = [e for e in entries if e.from_project]
             self._user_basemaps = [e for e in entries if not e.from_project]
             self._sync_custom_basemaps()

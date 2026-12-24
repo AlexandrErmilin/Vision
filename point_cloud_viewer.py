@@ -1812,6 +1812,19 @@ class PointCloudViewer(QtWidgets.QWidget):
         if self.ruler_p1 is None:
             return
 
+        if self.slice_mode == "horizontal":
+            d_m = float(np.hypot(self.ruler_p1[0] - pt[0], self.ruler_p1[1] - pt[1]))
+        elif self.slice_mode == "vertical_xz":
+            d_m = float(np.hypot(self.ruler_p1[0] - pt[0], self.ruler_p1[2] - pt[2]))
+        elif self.slice_mode == "vertical_yz":
+            d_m = float(np.hypot(self.ruler_p1[1] - pt[1], self.ruler_p1[2] - pt[2]))
+        else:
+            d_m = float(np.linalg.norm(self.ruler_p1 - pt))
+
+        if d_m < 0.002:
+            self.lbl_measure_result.setText("Точка Б слишком близко к точке А (< 2 мм) — выберите другую точку")
+            return
+
         self.ruler_p2 = pt
         r_marker = max(0.008, min(0.03, self.tree_width * 0.008))
         marker2 = pv.Sphere(radius=r_marker, center=pt)
@@ -1823,15 +1836,6 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.plotter.add_mesh(
             ruler_line, color="#ffd166", line_width=3.5, name="ruler_line", reset_camera=False, render=False
         )
-
-        if self.slice_mode == "horizontal":
-            d_m = float(np.hypot(self.ruler_p1[0] - self.ruler_p2[0], self.ruler_p1[1] - self.ruler_p2[1]))
-        elif self.slice_mode == "vertical_xz":
-            d_m = float(np.hypot(self.ruler_p1[0] - self.ruler_p2[0], self.ruler_p1[2] - self.ruler_p2[2]))
-        elif self.slice_mode == "vertical_yz":
-            d_m = float(np.hypot(self.ruler_p1[1] - self.ruler_p2[1], self.ruler_p1[2] - self.ruler_p2[2]))
-        else:
-            d_m = float(np.linalg.norm(self.ruler_p1 - self.ruler_p2))
 
         d_cm = d_m * 100.0
         self.last_measured_diam = d_cm
@@ -2007,6 +2011,12 @@ class PointCloudViewer(QtWidgets.QWidget):
         self.btn_slice_dbh.setEnabled(is_sliced)
         self.btn_slice_view.setEnabled(is_sliced)
 
+        if self.ruler_p1 is not None or self.ruler_p2 is not None:
+            self.ruler_p1 = None
+            self.ruler_p2 = None
+            self._clear_ruler_visuals()
+            if self.ruler_active and hasattr(self, "lbl_measure_result"):
+                self.lbl_measure_result.setText("Линейка: плоскость изменена, укажите точку А")
         self._update_slice_ui_visibility()
         self._update_slice_controls_range()
         self._apply_slice_and_render(reset_camera=False)
@@ -2014,6 +2024,11 @@ class PointCloudViewer(QtWidgets.QWidget):
     def _on_slice_pos_slider_changed(self, val: int):
         pos = val / 100.0
         self.slice_pos = pos
+        if self.ruler_p1 is not None:
+            self.ruler_p1 = None
+            self._clear_ruler_visuals()
+            if self.ruler_active and hasattr(self, "lbl_measure_result"):
+                self.lbl_measure_result.setText("Линейка: высота среза изменена, укажите точку А")
         self.spin_slice_pos.blockSignals(True)
         self.spin_slice_pos.setValue(pos)
         self.spin_slice_pos.blockSignals(False)
@@ -2021,6 +2036,11 @@ class PointCloudViewer(QtWidgets.QWidget):
 
     def _on_slice_pos_spin_changed(self, val: float):
         self.slice_pos = val
+        if self.ruler_p1 is not None:
+            self.ruler_p1 = None
+            self._clear_ruler_visuals()
+            if self.ruler_active and hasattr(self, "lbl_measure_result"):
+                self.lbl_measure_result.setText("Линейка: высота среза изменена, укажите точку А")
         self.slider_slice_pos.blockSignals(True)
         self.slider_slice_pos.setValue(int(round(val * 100)))
         self.slider_slice_pos.blockSignals(False)
@@ -2832,8 +2852,33 @@ class PointCloudViewer(QtWidgets.QWidget):
         if worker is not None:
             try:
                 worker.cancel()
+                try:
+                    worker.progress_changed.disconnect(self._on_scene_index_progress)
+                except Exception:
+                    pass
+                try:
+                    worker.index_ready.disconnect(self._on_scene_index_ready)
+                except Exception:
+                    pass
+                try:
+                    worker.index_failed.disconnect(self._on_scene_index_failed)
+                except Exception:
+                    pass
                 if worker.isRunning():
-                    worker.wait(2000)
+                    if not worker.wait(2000):
+                        # Держим ссылку до естественного завершения, чтобы Qt не уничтожил активный QThread
+                        retired = getattr(self, "_retired_scene_workers", None)
+                        if retired is None:
+                            retired = []
+                            self._retired_scene_workers = retired
+                        retired.append(worker)
+                        worker.setParent(None)
+                        worker.finished.connect(
+                            lambda w=worker, r=retired: (
+                                r.remove(w) if w in r else None,
+                                w.deleteLater(),
+                            )
+                        )
             except Exception:
                 pass
         idx = getattr(self, "_scene_index", None)
@@ -2943,6 +2988,8 @@ class PointCloudViewer(QtWidgets.QWidget):
         self._scene_worker = None
         if hasattr(self, "btn_scene_overlay"):
             self.btn_scene_overlay.setText("Наложить исходное облако")
+        if hasattr(self, "lbl_scene_info"):
+            self.lbl_scene_info.setText(f"{self.scene_cloud_path.name}: ошибка индексации")
         self.scene_index_status.emit(f"Не удалось проиндексировать сцену: {err_msg}")
 
     def _on_scene_overlay_toggled(self, checked: bool):

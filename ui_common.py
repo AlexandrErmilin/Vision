@@ -972,7 +972,21 @@ class EditableDropdown(QtWidgets.QComboBox):
             return self._commit_enter()
         if key == QtCore.Qt.Key.Key_Tab:
             if popup is not None and popup.isVisible():
-                self._commit_enter()
+                idx = popup.currentIndex()
+                if idx.isValid():
+                    chosen = str(idx.data() or "").strip()
+                    if chosen:
+                        self._applying_edit = True
+                        try:
+                            le.blockSignals(True)
+                            le.setText(chosen)
+                            le.setCursorPosition(len(chosen))
+                            le.blockSignals(False)
+                        finally:
+                            self._applying_edit = False
+                        self._has_inline_selection = False
+                        self.textChanged.emit(chosen)
+                popup.hide()
             elif self._has_inline_selection:
                 self._has_inline_selection = False
                 le.setCursorPosition(len(le.text()))

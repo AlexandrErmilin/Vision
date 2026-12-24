@@ -1597,6 +1597,15 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             return
         if not self.project_manager or not self.table_model:
             return
+        if (
+            getattr(self, "table_view", None) is not None
+            and self.table_view.state() == QtWidgets.QAbstractItemView.State.EditingState
+        ):
+            # Не прерываем ввод пользователя посреди редактирования ячейки
+            if getattr(self, "_auto_save_timer", None) is not None:
+                self._pending_auto_save = True
+                self._auto_save_timer.start(1500)
+            return
         if self.has_unsaved_project_changes():
             self._pending_auto_save = False
             self.action_save_changes(show_dialog=False)
@@ -1827,8 +1836,29 @@ class VisionMainWindow(QtWidgets.QMainWindow):
 
         self.load_project(Path(folder))
 
+    def _open_recent_project(self, target: Path):
+        """Безопасное открытие проекта из списка недавних с сохранением или подтверждением несохранённых правок."""
+        if self.has_unsaved_project_changes():
+            res = self._prompt_unsaved_changes("переключением проекта")
+            if res == QtWidgets.QMessageBox.StandardButton.Save:
+                if not self.action_save_changes(show_dialog=False, show_error_dialog=True):
+                    return
+            elif res == QtWidgets.QMessageBox.StandardButton.Discard:
+                if getattr(self, "point_cloud_view", None):
+                    self.point_cloud_view.discard_unsaved_changes()
+            else:
+                return
+        self.load_project(Path(target))
+
     def load_project(self, project_dir: Path):
         project_dir = Path(project_dir)
+        if not project_dir.is_dir():
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Папка не найдена",
+                f"Выбранная папка проекта не существует или недоступна:\n{project_dir}",
+            )
+            return
         self.current_project_dir = project_dir
         if getattr(self, "_auto_save_timer", None) is not None:
             self._auto_save_timer.stop()
@@ -1859,6 +1889,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
 
         self.statusBar().showMessage(f"Загрузка проекта {project_dir.name}...")
         empty_warning = False
+        load_error_msg: Optional[str] = None
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             self.project_manager = ProjectDataManager(project_dir)
@@ -1941,9 +1972,18 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             self._refresh_minimap_points(auto_fit=True)
             self._update_merge_parts_button_visibility()
 
+        except Exception as ex:
+            load_error_msg = str(ex)
+            self.statusBar().showMessage(f"Ошибка загрузки проекта: {ex}", 7000)
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-            if empty_warning:
+            if load_error_msg:
+                QtWidgets.QMessageBox.critical(
+                    self,
+                    "Ошибка загрузки проекта",
+                    f"Не удалось открыть проект «{project_dir.name}»:\n\n{load_error_msg}",
+                )
+            elif empty_warning:
                 QtWidgets.QMessageBox.warning(
                     self,
                     "Пустой проект",
@@ -1958,6 +1998,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         if getattr(self, "_saving_in_progress", False):
             return False
 
+        self._commit_active_table_editor()
         self._saving_in_progress = True
         try:
             if getattr(self, "_auto_save_timer", None) is not None:
@@ -2155,7 +2196,9 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             if idx_st >= 0:
                 self.insp_status.setCurrentIndex(idx_st)
             else:
-                self.insp_status.setCurrentIndex(0)
+                # Сохраняем нестандартное значение статуса, чтобы правки других полей не перезатёрли его
+                self.insp_status.addItem(st)
+                self.insp_status.setCurrentIndex(self.insp_status.count() - 1)
 
             self.insp_habitus.setText(_safe_str(row_dict.get('Habitus'), ''))
             self.insp_crown_defects.setText(_safe_str(row_dict.get('Crown_Defects'), ''))
@@ -2279,6 +2322,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         """Изменяет класс текущего объекта, перемещает файлы и корректно перенумеровывает."""
         if not self.project_manager or self._current_row_idx < 0:
             return
+        self._commit_active_table_editor()
 
         curr_row = self._current_row_idx
         prev_proxy_row = 0
@@ -2371,6 +2415,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         )
         if reply != QtWidgets.QMessageBox.StandardButton.Yes:
             return
+        self._commit_active_table_editor()
 
         curr_row = self._current_row_idx
         prev_proxy_row = 0
@@ -2553,6 +2598,8 @@ class VisionMainWindow(QtWidgets.QMainWindow):
                 self._auto_save_timer.stop()
             self._pending_auto_save = False
 
+            if getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes():
+                self.point_cloud_view.discard_unsaved_changes()
             self.point_cloud_view.load_las(None)
             self.photo_view.set_photos([])
 
@@ -2617,6 +2664,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
             )
             return
 
+        self._commit_active_table_editor()
         if getattr(self, "point_cloud_view", None) and self.point_cloud_view.has_unsaved_changes():
             self.point_cloud_view.save_cleaned_las(show_dialog=False)
         self.project_manager.sync_from_dataframe(self.table_model.get_dataframe())
@@ -3365,7 +3413,7 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         for p_str in valid_items[:8]:
             p_obj = Path(p_str)
             act = self.menu_recent_projects.addAction(f"{p_obj.name}  ({p_str})")
-            act.triggered.connect(lambda _checked=False, target=p_obj: self.load_project(target))
+            act.triggered.connect(lambda _checked=False, target=p_obj: self._open_recent_project(target))
 
         self.menu_recent_projects.addSeparator()
         act_clear = self.menu_recent_projects.addAction("Очистить список недавних проектов")
@@ -3435,6 +3483,14 @@ class VisionMainWindow(QtWidgets.QMainWindow):
         if isinstance(state, QtCore.QByteArray) and not state.isEmpty():
             if self.restoreState(state):
                 restored_any = True
+                screens = QtGui.QGuiApplication.screens()
+                if screens:
+                    for dock_name in ("dock_cloud", "dock_photo"):
+                        dock = getattr(self, dock_name, None)
+                        if dock is not None and dock.isFloating() and dock.isVisible():
+                            d_rect = dock.frameGeometry()
+                            if not any(s.availableGeometry().intersects(d_rect) for s in screens):
+                                dock.setFloating(False)
 
         split_state = settings.value("bottom_splitter_state")
         if hasattr(self, "h_splitter_bottom") and isinstance(split_state, QtCore.QByteArray) and not split_state.isEmpty():
@@ -3882,12 +3938,16 @@ class VisionMainWindow(QtWidgets.QMainWindow):
                 pass
 
         if getattr(self, "_update_worker", None) is not None:
+            uw = self._update_worker
+            self._update_worker = None
             try:
-                if self._update_worker.isRunning():
-                    self._update_worker.wait(1500)
+                if hasattr(uw, "cancel"):
+                    uw.cancel()
+                if uw.isRunning() and not uw.wait(1500):
+                    from updater import _retire_running_worker
+                    _retire_running_worker(uw)
             except (RuntimeError, Exception):
                 pass
-            self._update_worker = None
 
         if getattr(self, "point_cloud_view", None) is not None:
             try:

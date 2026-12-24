@@ -37,6 +37,20 @@ def _load_pixmap_exif_safe(path: Union[str, Path]) -> QtGui.QPixmap:
     try:
         reader = QtGui.QImageReader(str(path))
         reader.setAutoTransform(True)
+        sz = reader.size()
+        if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+            max_side = 8192
+            alloc_limit_mb = QtGui.QImageReader.allocationLimit() if hasattr(QtGui.QImageReader, "allocationLimit") else 256
+            est_raw_bytes = sz.width() * sz.height() * 4
+            limit_bytes = (alloc_limit_mb * 1024 * 1024) if alloc_limit_mb and alloc_limit_mb > 0 else (256 * 1024 * 1024)
+            if sz.width() > max_side or sz.height() > max_side or est_raw_bytes > int(limit_bytes * 0.9):
+                scale = min(
+                    max_side / max(sz.width(), sz.height()),
+                    (limit_bytes * 0.85 / max(1, est_raw_bytes)) ** 0.5,
+                )
+                tw = max(1, int(round(sz.width() * scale)))
+                th = max(1, int(round(sz.height() * scale)))
+                reader.setScaledSize(QtCore.QSize(tw, th))
         img = reader.read()
         if not img.isNull():
             pix = QtGui.QPixmap.fromImage(img)
@@ -429,7 +443,7 @@ class PhotoViewer(QtWidgets.QWidget):
 
     def set_photos(self, photo_paths: List[Path], las_path: Any = _UNSET):
         """Задает список доступных фотографий для текущего выбранного объекта."""
-        self.photos = [Path(p) for p in (photo_paths or []) if p and Path(p).exists()]
+        self.photos = [Path(p) for p in (photo_paths or []) if p and Path(p).is_file()]
         if las_path is not _UNSET:
             self.current_las_path = las_path
         elif not self.photos:

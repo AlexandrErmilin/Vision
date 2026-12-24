@@ -16,7 +16,12 @@ from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from attribute_model import CLASS_CONFIG, ProjectDataManager, detect_class_from_filename
+from attribute_model import (
+    CLASS_CONFIG,
+    ProjectDataManager,
+    detect_class_from_filename,
+    detect_class_from_string,
+)
 
 SEVERITY_LABELS_RU = {
     "error": "Ошибка",
@@ -76,7 +81,7 @@ def validate_project(
         for child in sorted(project_dir.iterdir(), key=lambda p: p.name):
             if not child.is_dir():
                 continue
-            if child.name.startswith("_tmp_ren_"):
+            if child.name.startswith(("_tmp_ren_", "_tmp_undo_merge_")):
                 issues.append(
                     ValidationIssue(
                         severity="error",
@@ -98,6 +103,19 @@ def validate_project(
                         filename=child.name,
                         message=(
                             f"Присутствует папка сохранённых ранее неучтённых файлов '{child.name}'."
+                        ),
+                    )
+                )
+            elif child.name.startswith(".vision_merged_backup_") or child.name == ".vision_trash":
+                issues.append(
+                    ValidationIssue(
+                        severity="info",
+                        category="Служебные файлы",
+                        row_index=None,
+                        filename=child.name,
+                        message=(
+                            f"Служебная резервная папка '{child.name}' занимает место на диске; "
+                            "можно очистить после окончательной проверки."
                         ),
                     )
                 )
@@ -131,7 +149,7 @@ def validate_project(
 
     # Проверка дубликатов FileName
     fn_first_row: Dict[str, int] = {}
-    seen_filenames_lower = set()
+    seen_las_resolved = set()
 
     species_filled = 0
     species_missing = 0
@@ -146,7 +164,6 @@ def validate_project(
         fn = _clean_text(row_dict.get("FileName"))
         fn_key = fn.lower()
         if fn:
-            seen_filenames_lower.add(fn_key)
             if fn_key in fn_first_row:
                 issues.append(
                     ValidationIssue(
@@ -188,6 +205,11 @@ def validate_project(
                     message=f"Не найден файл облака точек (.las/.laz) для '{fn or f'строки {r + 1}'}'.",
                 )
             )
+        else:
+            try:
+                seen_las_resolved.add(las_path.resolve())
+            except Exception:
+                seen_las_resolved.add(las_path)
 
         # Проверка соответствия раздела по префиксу имени и Жизненной форме
         lf = _clean_text(row_dict.get("LifeForm"))
@@ -195,7 +217,8 @@ def validate_project(
         fn_has_known_prefix = bool(
             fn and (fn.split("_", 1)[0].lower() in CLASS_CONFIG)
         )
-        if fn_has_known_prefix and expected_lf and lf and lf != CLASS_CONFIG.get(fn_cls, {}).get("name", ""):
+        lf_cls = detect_class_from_string(lf) if lf else None
+        if fn_has_known_prefix and lf and lf_cls != fn_cls:
             issues.append(
                 ValidationIssue(
                     severity="warning",
@@ -234,7 +257,7 @@ def validate_project(
                 )
 
         found_photos = project_manager.get_photos_for_row(row_dict)
-        if not found_photos:
+        if not found_photos and cls_code in VEGETATION_CLASSES:
             without_photos += 1
             issues.append(
                 ValidationIssue(
@@ -336,6 +359,18 @@ def validate_project(
                     message="Отсутствуют координаты расположения объекта (Широта/Долгота = 0 и нет геометрии).",
                 )
             )
+        elif abs(lat) > 90.0 or abs(lon) > 180.0:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    category="Координаты",
+                    row_index=r,
+                    filename=fn or f"Строка {r + 1}",
+                    message=(
+                        f"Координаты вне диапазона WGS84: широта={lat:.6f}, долгота={lon:.6f}."
+                    ),
+                )
+            )
 
         # Аварийные и сухостойные деревья (для итогового контроля перед сдачей)
         status_str = _clean_text(row_dict.get("Status"))
@@ -361,17 +396,18 @@ def validate_project(
         except Exception:
             scene_resolved = scene_path
 
-    for key, las_p in sorted(project_manager.las_index.items(), key=lambda kv: str(kv[1])):
-        if "." not in key:
+    checked_orphan_paths = set()
+    for _key, las_p in sorted(project_manager.las_index.items(), key=lambda kv: str(kv[1])):
+        try:
+            las_resolved = las_p.resolve()
+        except Exception:
+            las_resolved = las_p
+        if las_resolved in checked_orphan_paths:
             continue
-        if scene_resolved is not None:
-            try:
-                if las_p.resolve() == scene_resolved:
-                    continue
-            except Exception:
-                if las_p == scene_path:
-                    continue
-        if las_p.name.lower() not in seen_filenames_lower:
+        checked_orphan_paths.add(las_resolved)
+        if scene_resolved is not None and las_resolved == scene_resolved:
+            continue
+        if las_resolved not in seen_las_resolved:
             try:
                 rel = las_p.relative_to(project_dir).as_posix()
             except ValueError:
@@ -636,7 +672,15 @@ class ProjectValidationDialog(QtWidgets.QDialog):
         )
         if not path:
             return
-        self.export_to_csv(Path(path))
+        try:
+            self.export_to_csv(Path(path))
+        except OSError as ex:
+            QtWidgets.QMessageBox.critical(
+                self,
+                "Ошибка сохранения отчёта",
+                f"Не удалось сохранить отчёт в файл:\n{path}\n\nПричина: {ex}",
+            )
+            return
         QtWidgets.QMessageBox.information(
             self,
             "Отчёт сохранён",

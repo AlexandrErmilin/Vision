@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,132 @@ from version import (
 _INSTALLER_RE = re.compile(r"^vision_setup_.*\.exe$", re.IGNORECASE)
 _PORTABLE_ZIP_RE = re.compile(r"^vision_.*_win64\.zip$", re.IGNORECASE)
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$")
+_RETIRED_WORKERS: List[QtCore.QThread] = []
+
+
+def _retire_running_worker(worker: QtCore.QThread) -> None:
+    """Отсоединяет незавершённый поток от родителя, чтобы Qt не упал при уничтожении окна."""
+    try:
+        worker.setParent(None)
+    except Exception:
+        pass
+    if worker not in _RETIRED_WORKERS:
+        _RETIRED_WORKERS.append(worker)
+
+    def _cleanup(w=worker):
+        try:
+            _RETIRED_WORKERS.remove(w)
+        except ValueError:
+            pass
+        try:
+            w.deleteLater()
+        except Exception:
+            pass
+
+    try:
+        worker.finished.connect(_cleanup)
+    except Exception:
+        pass
+
+
+def _update_cache_path() -> Path:
+    return get_user_data_dir() / "update_check_cache.json"
+
+
+def _load_update_cache() -> Dict[str, object]:
+    p = _update_cache_path()
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_update_cache(etag: str, payload: dict) -> None:
+    try:
+        p = _update_cache_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"etag": str(etag or ""), "payload": payload}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(str(tmp), str(p))
+    except Exception:
+        pass
+
+
+def _fallback_check_via_web_redirect(
+    session: requests.Session,
+    headers: Dict[str, str],
+    prefer_installer: bool,
+    strict_asset_kind: bool,
+) -> Optional[ReleaseInfo]:
+    """
+    Резервная проверка последнего выпуска без лимита GitHub API (60 запр./ч):
+    следует по перенаправлению /releases/latest -> /releases/tag/<tag> и строит ссылки на файлы.
+    """
+    latest_url = f"{GITHUB_RELEASES_URL}/latest"
+    resp = session.get(latest_url, headers=headers, timeout=(4, 10), allow_redirects=True)
+    if resp.status_code != 200:
+        return None
+    final_url = str(resp.url or "")
+    m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    if not m:
+        return None
+    tag_name = m.group(1).strip()
+    ver_str = normalize_version(tag_name)
+    try:
+        Version(ver_str)
+    except InvalidVersion:
+        return None
+
+    base_dl = f"{GITHUB_RELEASES_URL}/download/{tag_name}"
+    inst_name = f"Vision_Setup_{ver_str}.exe"
+    zip_name = f"Vision_{ver_str}_win64.zip"
+    cs_name = "SHA256SUMS.txt"
+
+    assets: List[dict] = []
+    for name in (inst_name, zip_name):
+        url = f"{base_dl}/{name}"
+        size_val = 0
+        try:
+            hr = session.head(url, headers=headers, timeout=(4, 8), allow_redirects=True)
+            if hr.status_code == 200:
+                cl = hr.headers.get("Content-Length")
+                if cl and str(cl).isdigit():
+                    size_val = int(cl)
+                assets.append({"name": name, "browser_download_url": url, "size": size_val})
+        except requests.RequestException:
+            continue
+
+    if not assets:
+        return None
+
+    try:
+        cs_hr = session.head(f"{base_dl}/{cs_name}", headers=headers, timeout=(4, 8), allow_redirects=True)
+        if cs_hr.status_code == 200:
+            assets.append({"name": cs_name, "browser_download_url": f"{base_dl}/{cs_name}", "size": 0})
+    except requests.RequestException:
+        pass
+
+    payload = {
+        "tag_name": tag_name,
+        "name": f"{APP_NAME} {tag_name}",
+        "body": "Получено без GitHub API (из-за ограничения частоты запросов для текущего IP).",
+        "html_url": final_url,
+        "draft": False,
+        "prerelease": False,
+        "assets": assets,
+    }
+    return parse_github_release(
+        payload,
+        prefer_installer=prefer_installer,
+        strict_asset_kind=strict_asset_kind,
+    )
 
 
 @dataclass
@@ -391,7 +519,7 @@ if (($rc -lt 8) -and $copyOk) {{
 
 
 class UpdateCheckWorker(QtCore.QThread):
-    """Фоновый поток проверки наличия новой версии программы на GitHub."""
+    """Фоновый поток проверки наличия новой версии программы на GitHub (с ETag и обходом 403)."""
 
     update_available = QtCore.pyqtSignal(object)
     up_to_date = QtCore.pyqtSignal(str)
@@ -400,32 +528,89 @@ class UpdateCheckWorker(QtCore.QThread):
     def __init__(self, manual: bool = False, parent=None):
         super().__init__(parent)
         self.manual = bool(manual)
+        self._cancelled = False
+        self._session: Optional[requests.Session] = None
+
+    def cancel(self):
+        self._cancelled = True
+        sess = self._session
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def run(self):
         headers = {
             "Accept": "application/vnd.github+json",
             "User-Agent": f"{APP_NAME}/{APP_VERSION}",
         }
+        cache = _load_update_cache()
+        cached_etag = str(cache.get("etag") or "").strip()
+        cached_payload = cache.get("payload") if isinstance(cache.get("payload"), dict) else None
+        if cached_etag:
+            headers["If-None-Match"] = cached_etag
+
+        prefer_installer = is_installed_app() or not is_frozen_app()
+        strict_kind = is_frozen_app()
+        session = requests.Session()
+        self._session = session
         try:
-            resp = requests.get(GITHUB_API_LATEST_RELEASE, headers=headers, timeout=8)
-            if resp.status_code == 404:
-                if self.manual:
-                    self.up_to_date.emit(APP_VERSION)
-                else:
-                    self.up_to_date.emit(APP_VERSION)
+            resp = session.get(GITHUB_API_LATEST_RELEASE, headers=headers, timeout=(4, 8))
+            if self._cancelled:
                 return
-            if resp.status_code != 200:
+
+            if resp.status_code == 304 and cached_payload is not None:
+                payload = cached_payload
+            elif resp.status_code == 404:
+                self.up_to_date.emit(APP_VERSION)
+                return
+            elif resp.status_code in (403, 429):
+                # Лимит запросов GitHub API (60/ч на IP) — пробуем резервный переход /releases/latest
+                fallback_info = None
+                try:
+                    fallback_info = _fallback_check_via_web_redirect(
+                        session,
+                        {"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+                        prefer_installer=prefer_installer,
+                        strict_asset_kind=strict_kind,
+                    )
+                except requests.RequestException:
+                    fallback_info = None
+                if self._cancelled:
+                    return
+                if fallback_info is not None:
+                    if is_newer_version(fallback_info.version, APP_VERSION):
+                        self.update_available.emit(fallback_info)
+                    else:
+                        self.up_to_date.emit(APP_VERSION)
+                    return
+
+                reset_hint = ""
+                reset_hdr = resp.headers.get("X-RateLimit-Reset")
+                if reset_hdr and str(reset_hdr).isdigit():
+                    reset_ts = time.strftime("%H:%M", time.localtime(int(reset_hdr)))
+                    reset_hint = f" (сброс лимита примерно в {reset_ts})"
+                self.check_failed.emit(
+                    f"Сервер обновлений временно ограничил запросы (код {resp.status_code}){reset_hint}. "
+                    "Попробуйте позже или проверьте страницу выпусков."
+                )
+                return
+            elif resp.status_code != 200:
                 self.check_failed.emit(
                     f"Сервер обновлений вернул код ответа {resp.status_code}."
                 )
                 return
+            else:
+                payload = resp.json()
+                new_etag = str(resp.headers.get("ETag") or "").strip()
+                if new_etag and isinstance(payload, dict):
+                    _save_update_cache(new_etag, payload)
 
-            payload = resp.json()
-            prefer_installer = is_installed_app() or not is_frozen_app()
             info = parse_github_release(
                 payload,
                 prefer_installer=prefer_installer,
-                strict_asset_kind=is_frozen_app(),
+                strict_asset_kind=strict_kind,
             )
             if info is None:
                 self.up_to_date.emit(APP_VERSION)
@@ -436,11 +621,21 @@ class UpdateCheckWorker(QtCore.QThread):
             else:
                 self.up_to_date.emit(APP_VERSION)
         except requests.RequestException:
+            if self._cancelled:
+                return
             self.check_failed.emit(
                 "Не удалось подключиться к серверу обновлений. Проверьте подключение к интернету."
             )
         except Exception as e:
+            if self._cancelled:
+                return
             self.check_failed.emit(f"Ошибка при проверке обновлений: {e}")
+        finally:
+            self._session = None
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 class UpdateDownloadWorker(QtCore.QThread):
@@ -456,6 +651,7 @@ class UpdateDownloadWorker(QtCore.QThread):
         self.dest_dir = Path(dest_dir)
         self._cancelled = False
         self._active_resp = None
+        self._session: Optional[requests.Session] = None
 
     def cancel(self):
         self._cancelled = True
@@ -465,19 +661,30 @@ class UpdateDownloadWorker(QtCore.QThread):
                 resp.close()
             except Exception:
                 pass
+        sess = getattr(self, "_session", None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
     def run(self):
         headers = {"User-Agent": f"{APP_NAME}/{APP_VERSION}"}
         target_path = self.dest_dir / self.release_info.asset_name
         part_path = self.dest_dir / f"{self.release_info.asset_name}.part"
+        session = requests.Session()
+        self._session = session
         try:
             self.dest_dir.mkdir(parents=True, exist_ok=True)
             expected_sha256: Optional[str] = None
             if self.release_info.checksums_url:
                 try:
-                    cs_resp = requests.get(
-                        self.release_info.checksums_url, headers=headers, timeout=10
+                    cs_resp = session.get(
+                        self.release_info.checksums_url, headers=headers, timeout=(4, 10)
                     )
+                    if self._cancelled:
+                        self.failed.emit("Загрузка обновления отменена пользователем.")
+                        return
                     if cs_resp.status_code != 200:
                         self.failed.emit(
                             f"Не удалось получить файл контрольных сумм SHA-256 (код {cs_resp.status_code})."
@@ -489,6 +696,9 @@ class UpdateDownloadWorker(QtCore.QThread):
                         or sums.get(self.release_info.asset_name.lower())
                     )
                 except Exception as cs_exc:
+                    if self._cancelled:
+                        self.failed.emit("Загрузка обновления отменена пользователем.")
+                        return
                     self.failed.emit(
                         f"Не удалось проверить контрольные суммы обновления: {cs_exc}"
                     )
@@ -499,8 +709,12 @@ class UpdateDownloadWorker(QtCore.QThread):
                     )
                     return
 
-            with requests.get(
-                self.release_info.asset_url, headers=headers, stream=True, timeout=20
+            if self._cancelled:
+                self.failed.emit("Загрузка обновления отменена пользователем.")
+                return
+
+            with session.get(
+                self.release_info.asset_url, headers=headers, stream=True, timeout=(4, 20)
             ) as resp:
                 self._active_resp = resp
                 try:
@@ -559,11 +773,23 @@ class UpdateDownloadWorker(QtCore.QThread):
         except requests.RequestException:
             if part_path.exists():
                 part_path.unlink(missing_ok=True)
-            self.failed.emit("Связь прервалась во время загрузки обновления.")
+            if self._cancelled:
+                self.failed.emit("Загрузка обновления отменена пользователем.")
+            else:
+                self.failed.emit("Связь прервалась во время загрузки обновления.")
         except Exception as e:
             if part_path.exists():
                 part_path.unlink(missing_ok=True)
-            self.failed.emit(f"Ошибка при загрузке обновления: {e}")
+            if self._cancelled:
+                self.failed.emit("Загрузка обновления отменена пользователем.")
+            else:
+                self.failed.emit(f"Ошибка при загрузке обновления: {e}")
+        finally:
+            self._session = None
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 class UpdateDialog(QtWidgets.QDialog):
@@ -812,8 +1038,15 @@ class UpdateDialog(QtWidgets.QDialog):
         self.ready_to_restart.emit()
         self.accept()
 
+    def reject(self):
+        if self.download_worker is not None and self.download_worker.isRunning():
+            self._on_later_or_cancel()
+            return
+        super().reject()
+
     def closeEvent(self, event: QtGui.QCloseEvent):
         if self.download_worker is not None and self.download_worker.isRunning():
             self.download_worker.cancel()
-            self.download_worker.wait(3000)
+            if not self.download_worker.wait(3000):
+                _retire_running_worker(self.download_worker)
         super().closeEvent(event)
